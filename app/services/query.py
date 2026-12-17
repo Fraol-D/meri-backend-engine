@@ -11,6 +11,8 @@ from sqlalchemy.orm import Session
 from app.business_time import business_today
 from app.errors import NeedsClarification
 from app.models import Event, active_events_query
+from app.services.balances import compute_customer_debt_balances
+from app.services.inventory import compute_inventory_state
 from app.services.normalization import (
     DEFAULT_CURRENCY,
     decimal_from_value,
@@ -500,19 +502,8 @@ def _inventory_quantity(events: list[Event], item: str) -> Decimal:
     purchase +quantity, sale -quantity, inventory_adjustment +signed quantity.
     """
     item_key = normalize_item_name(item)
-    quantity = Decimal("0")
-    for event in events:
-        event_item = event.data.get("item") if isinstance(event.data, dict) else None
-        if not isinstance(event_item, str) or normalize_item_name(event_item) != item_key:
-            continue
-        qty = _as_amount(event.data.get("quantity"))
-        if event.event_type == "purchase":
-            quantity += qty
-        elif event.event_type == "sale":
-            quantity -= qty
-        elif event.event_type == "inventory_adjustment":
-            quantity += qty
-    return quantity
+    entry = compute_inventory_state(events).get(item_key)
+    return entry["quantity"] if entry is not None else Decimal("0")
 
 
 def _compute_inventory_value(events: list[Event], item_filter: str | None = None) -> dict[str, Any]:
@@ -655,35 +646,6 @@ def _compute_inventory_value(events: list[Event], item_filter: str | None = None
     return {"query_type": "inventory_value", "result": result, "message": message}
 
 
-def _customer_balances(events: list[Event]) -> dict[str, dict[str, Any]]:
-    balances: dict[str, dict[str, Any]] = {}
-    for event in events:
-        if event.event_type != "customer_debt":
-            continue
-        name = event.data.get("customer")
-        if not isinstance(name, str) or not name.strip():
-            continue
-        key = normalize_key(name)
-        row = balances.setdefault(
-            key,
-            {
-                "customer": name.strip(),
-                "amount": Decimal("0"),
-                "currencies": set(),
-            },
-        )
-        amount = _as_amount(event.data.get("amount"))
-        direction = event.data.get("direction")
-        if direction == "owed_to_business":
-            row["amount"] += amount
-        elif direction == "owed_by_business":
-            row["amount"] -= amount
-        row["customer"] = name.strip()
-        currency = event.data.get("currency") or DEFAULT_CURRENCY
-        row["currencies"].add(str(currency).upper())
-    return balances
-
-
 def answer_query(
     db: Session,
     business_id: str,
@@ -783,37 +745,38 @@ def answer_query(
         return _compute_inventory_value(events, item_filter=intent.item)
 
     if intent.query_type == "customer_debt":
-        balances = _customer_balances(events)
+        balances = compute_customer_debt_balances(events)
         if intent.customer:
             key = normalize_key(intent.customer)
-            row = balances.get(
-                key,
-                {"customer": intent.customer, "amount": Decimal("0"), "currencies": set()},
-            )
-            amount: Decimal = row["amount"]
+            matching = [
+                row for (cust_key, _curr), row in balances.items() if cust_key == key
+            ]
+            if not matching:
+                customer_name = intent.customer
+                amount = Decimal("0")
+                currency = DEFAULT_CURRENCY
+            else:
+                currency = _require_single_currency({row["currency"] for row in matching})
+                row = matching[0]
+                customer_name = row["customer"]
+                amount = row["amount"]
             amount_out = money_to_json(amount)
-            currency = _require_single_currency(set(row.get("currencies") or []))
             result = {
-                "customer": row["customer"],
+                "customer": customer_name,
                 "amount": amount_out,
                 "currency": currency,
                 "direction": "owed_to_business" if amount >= 0 else "owed_by_business",
             }
             if amount > 0:
-                message = f"{row['customer']} owes you {format_money(amount, currency)}."
+                message = f"{customer_name} owes you {format_money(amount, currency)}."
             elif amount < 0:
-                message = f"You owe {row['customer']} {format_money(abs(amount), currency)}."
+                message = f"You owe {customer_name} {format_money(abs(amount), currency)}."
             else:
-                message = f"{row['customer']} does not currently owe you money."
+                message = f"{customer_name} does not currently owe you money."
             return {"query_type": "customer_debt", "result": result, "message": message}
 
         positive = [row for row in balances.values() if row["amount"] > 0]
-        list_currency = _require_single_currency(
-            {
-                _require_single_currency(set(row.get("currencies") or []))
-                for row in positive
-            }
-        )
+        list_currency = _require_single_currency({row["currency"] for row in positive})
         positive.sort(key=lambda row: row["amount"], reverse=True)
         outstanding = [
             {

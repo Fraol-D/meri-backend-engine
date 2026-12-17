@@ -18,12 +18,12 @@ from app.schemas import (
     RecentActivityItem,
     SalesTodayMetric,
 )
+from app.services.balances import compute_customer_debt_balances
+from app.services.inventory import compute_inventory_state
 from app.services.normalization import (
     DEFAULT_CURRENCY,
     decimal_from_value,
     money_to_json,
-    normalize_item_name,
-    normalize_key,
     quantity_to_json,
 )
 
@@ -95,6 +95,13 @@ def _event_description(event: Event) -> str:
         if direction == "owed_to_business":
             return f"Debt: {cust} owes business"
         return f"Debt: business owes {cust}"
+
+    if event_type == "debt_payment":
+        cust = data.get("customer", "Customer")
+        note = data.get("note")
+        if isinstance(note, str) and note.strip():
+            return f"Debt payment: {cust} paid ({note.strip()})"
+        return f"Debt payment: {cust} paid"
 
     if event_type == "inventory_adjustment":
         item = data.get("item", "item")
@@ -171,32 +178,7 @@ def compute_dashboard_metrics(
     )
 
     # 3. Outstanding Customer Debt (netted per customer and currency)
-    debt_balances: dict[tuple[str, str], dict[str, Any]] = {}
-    for e in reversed(events):
-        if e.event_type != "customer_debt" or not isinstance(e.data, dict):
-            continue
-        raw_name = e.data.get("customer")
-        if not isinstance(raw_name, str) or not raw_name.strip():
-            continue
-        cust_key = normalize_key(raw_name)
-        curr = _event_currency(e)
-        row = debt_balances.setdefault(
-            (cust_key, curr),
-            {
-                "customer": raw_name.strip(),
-                "currency": curr,
-                "amount": Decimal("0"),
-                "event_count": 0,
-            },
-        )
-        amt = decimal_from_value(e.data.get("amount"))
-        direction = e.data.get("direction")
-        if direction == "owed_to_business":
-            row["amount"] += amt
-        elif direction == "owed_by_business":
-            row["amount"] -= amt
-        row["customer"] = raw_name.strip()
-        row["event_count"] += 1
+    debt_balances = compute_customer_debt_balances(events)
 
     positive_debt_rows = [r for r in debt_balances.values() if r["amount"] > 0]
     debt_by_currency: dict[str, Decimal] = {}
@@ -241,44 +223,7 @@ def compute_dashboard_metrics(
         }
 
     # 4. Inventory Metric
-    tracked_items: dict[str, dict[str, Any]] = {}
-    for e in events:
-        if e.event_type not in {"purchase", "sale", "inventory_adjustment"}:
-            continue
-        if not isinstance(e.data, dict):
-            continue
-        raw_item = e.data.get("item")
-        if not isinstance(raw_item, str) or not raw_item.strip():
-            continue
-        item_name = raw_item.strip()
-        norm_key = normalize_item_name(item_name)
-
-        if norm_key not in tracked_items:
-            raw_threshold = e.data.get("low_stock_threshold")
-            if raw_threshold is None:
-                raw_threshold = e.data.get("threshold")
-            tracked_items[norm_key] = {
-                "item": item_name,
-                "quantity": Decimal("0"),
-                "unit": e.data.get("unit") or "units",
-                "threshold": decimal_from_value(raw_threshold) if raw_threshold is not None else None,
-            }
-
-        qty = decimal_from_value(e.data.get("quantity"))
-        if e.event_type == "purchase":
-            tracked_items[norm_key]["quantity"] += qty
-        elif e.event_type == "sale":
-            tracked_items[norm_key]["quantity"] -= qty
-        elif e.event_type == "inventory_adjustment":
-            tracked_items[norm_key]["quantity"] += qty
-
-        if e.data.get("unit") and tracked_items[norm_key]["unit"] == "units":
-            tracked_items[norm_key]["unit"] = str(e.data["unit"])
-        raw_threshold = e.data.get("low_stock_threshold")
-        if raw_threshold is None:
-            raw_threshold = e.data.get("threshold")
-        if raw_threshold is not None and tracked_items[norm_key]["threshold"] is None:
-            tracked_items[norm_key]["threshold"] = decimal_from_value(raw_threshold)
+    tracked_items = compute_inventory_state(events)
 
     all_items: list[LowStockItem] = []
     low_stock_items: list[LowStockItem] = []
@@ -292,7 +237,7 @@ def compute_dashboard_metrics(
         item_entry = LowStockItem(
             item=item_info["item"],
             quantity=quantity_to_json(qty),
-            unit=str(item_info["unit"]),
+            unit=str(item_info["unit"] or "units"),
         )
         all_items.append(item_entry)
         if qty <= thresh:

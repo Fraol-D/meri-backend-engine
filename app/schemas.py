@@ -8,6 +8,7 @@ SUPPORTED_EVENT_TYPES = (
     "purchase",
     "inventory_adjustment",
     "customer_debt",
+    "debt_payment",
 )
 
 Language = str
@@ -17,6 +18,7 @@ EventType = Literal[
     "purchase",
     "inventory_adjustment",
     "customer_debt",
+    "debt_payment",
 ]
 
 

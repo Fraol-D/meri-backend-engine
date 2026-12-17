@@ -92,6 +92,10 @@ The API should support natural-language interaction while keeping the resulting 
 
 `POST /api/v1/events`
 
+Optional query parameter:
+
+* `allow_oversell` (boolean, default `false`): when `true`, bypasses the overselling stock guard for `sale` events. Never stored in `data`.
+
 ## Purpose
 
 Records a business event after the user's natural-language request has been interpreted and validated.
@@ -103,6 +107,7 @@ Supported MVP event types:
 * `purchase`
 * `inventory_adjustment`
 * `customer_debt`
+* `debt_payment`
 
 The API should be designed so additional event types can be added later without redesigning the entire system.
 
@@ -161,12 +166,22 @@ Example:
 
 Possible fields:
 
-* `item`
-* `quantity`
-* `amount`
-* `currency`
-* `customer`
-* `date`
+* `item` (required)
+* `quantity` (required, > 0)
+* `amount` (required, > 0 — total sale value after discounts)
+* `currency` (optional, default `ETB`)
+* `customer` (optional; required when `paid_amount` leaves an unpaid balance)
+* `date` (optional, ISO `YYYY-MM-DD`, defaults to business today)
+* `unit` (optional, string or null)
+* `paid_amount` (optional, number with `0 <= paid_amount <= amount`; absent or `null` means fully paid)
+
+Credit/partial-payment rules for `sale`:
+
+* `unpaid = amount - paid_amount` (when `paid_amount` is present and not `null`; otherwise `0`).
+* Negative `paid_amount` or `paid_amount > amount` returns `400 VALIDATION_ERROR`.
+* If `unpaid > 0` and `customer` is missing/blank, the backend returns `400 NEEDS_CLARIFICATION` with `missing_fields: ["customer"]` and message `"Who owes the remaining {unpaid} {currency}?"`.
+* Stock decreases by `quantity` exactly like any sale, and sales totals continue to count the full `amount`.
+* Success/update messages include the remaining balance owed when `unpaid > 0` (e.g. `"Sale recorded successfully: 2 shirts for 1000 ETB. Abebe owes 400 ETB."`).
 
 ---
 
@@ -275,6 +290,78 @@ Possible fields:
 
 ---
 
+## Debt Payment
+
+Records a customer paying back money they owe the business.
+
+Example:
+
+```json
+{
+  "event_type": "debt_payment",
+  "data": {
+    "customer": "Abebe",
+    "amount": 400,
+    "currency": "ETB",
+    "date": "2026-09-17",
+    "note": "for shirts"
+  }
+}
+```
+
+Possible fields:
+
+* `customer` (required, non-empty string)
+* `amount` (required, > 0)
+* `currency` (optional, default `ETB`)
+* `date` (optional, ISO `YYYY-MM-DD`, defaults to business today)
+* `note` (optional, string or null)
+
+Overpayment is allowed (a customer's balance may drop below zero; the dashboard only lists positive balances).
+
+### Customer Debt Balance Formula
+
+Across `GET /api/v1/dashboard` (`customer_debt`) and `POST /api/v1/query` debt queries, each customer's balance is computed dynamically per normalized customer name and currency over active (non soft-deleted) events:
+
+```text
+balance = sum(customer_debt where direction == "owed_to_business")
+        - sum(customer_debt where direction == "owed_by_business")
+        + sum(sale unpaid portions where paid_amount < amount)
+        - sum(debt_payment amounts)
+```
+
+Because balances are derived from active events, editing or soft-deleting any contributing event recalculates the balance immediately.
+
+---
+
+## Stock Guard (Overselling)
+
+Current stock for an item is computed over active events using the same item-name normalization as the dashboard inventory (`purchases + inventory_adjustments - sales`). An item is **tracked** if it has at least one active `purchase` or `inventory_adjustment` event; untracked items are never blocked.
+
+When `POST /api/v1/events` creates a `sale`, or `PATCH /api/v1/events/{event_id}` updates a `sale` in a way that can reduce stock further (quantity increases or normalized item name changes, excluding the event being edited from available stock), and `quantity > available` for a tracked item (unless `allow_oversell=true` is passed as a query parameter), the backend rejects the request with `409 Conflict` and saves nothing. Editing only non-stock fields (such as price, amount, `paid_amount`, customer, date, or note) or reducing quantity on a `sale` never triggers `409`, even when stock is already negative:
+
+```json
+{
+  "success": false,
+  "error": {
+    "code": "INSUFFICIENT_STOCK",
+    "message": "Only 5 shirts in stock, but this sale is for 10.",
+    "details": {
+      "item": "shirts",
+      "available": 5,
+      "requested": 10,
+      "unit": null
+    }
+  }
+}
+```
+
+When `available <= 0`, `error.message` is `"No <item> left in stock, but this sale is for <requested>."` while `error.details.available` preserves the true computed number (which may be `0` or negative).
+
+Purchases, expenses, customer debts, and debt payments are unaffected. An idempotent replay (`Idempotency-Key`) of an already-saved sale returns the saved event (`201`) without triggering a `409`.
+
+---
+
 # 7. Event Response
 
 ## Success
@@ -356,7 +443,7 @@ All event-management endpoints require Bearer authentication (`Authorization: Be
 
 Query parameters:
 
-* `types` (optional): comma-separated subset of `sale`, `purchase`, `expense`, `customer_debt`, `inventory_adjustment` (unknown type returns `400 VALIDATION_ERROR`).
+* `types` (optional): comma-separated subset of `sale`, `purchase`, `expense`, `customer_debt`, `debt_payment`, `inventory_adjustment` (unknown type returns `400 VALIDATION_ERROR`).
 * `start`, `end` (optional): inclusive ISO business dates (`YYYY-MM-DD`) matched against `data.date` (invalid date or `start > end` returns `400 VALIDATION_ERROR`).
 * `limit` (optional): default `20`, min `1`, max `100` (out of range returns `400 VALIDATION_ERROR`).
 * `offset` (optional): default `0`, min `0`.
@@ -392,9 +479,9 @@ Returns `404 NOT_FOUND` if the event does not exist, belongs to another business
 
 ## Edit Event
 
-`PATCH /api/v1/events/{event_id}`
+`PATCH /api/v1/events/{event_id}` (optional query parameter `allow_oversell=true`)
 
-Replaces the event's `data` payload in full (`event_type` cannot be changed). The new `data` is validated using the same per-type handler as `POST /api/v1/events` (required fields, Decimal money/bounds checks, currency/date normalization, unit-word guard computed excluding the event being edited). Updates `updated_at`.
+Replaces the event's `data` payload in full (`event_type` cannot be changed). The new `data` is validated using the same per-type handler as `POST /api/v1/events` (required fields, Decimal money/bounds checks, currency/date normalization, unit-word guard computed excluding the event being edited, and for `sale` events the overselling stock guard computed excluding the event being edited unless `allow_oversell=true`). Updates `updated_at`.
 
 Request:
 
@@ -420,7 +507,7 @@ Response (`200 OK`):
 }
 ```
 
-Returns `404 NOT_FOUND` if nonexistent, owned by another business, or soft-deleted; `400` (`VALIDATION_ERROR` or `NEEDS_CLARIFICATION`) on invalid data; `500 PERSISTENCE_ERROR` if the transaction commit fails.
+Returns `404 NOT_FOUND` if nonexistent, owned by another business, or soft-deleted; `400` (`VALIDATION_ERROR` or `NEEDS_CLARIFICATION`) on invalid data; `409 INSUFFICIENT_STOCK` if updating a `sale` increases quantity or changes the normalized item name such that it exceeds available stock of a tracked item without `allow_oversell=true`; `500 PERSISTENCE_ERROR` if the transaction commit fails.
 
 ## Soft-Delete Event
 
@@ -553,6 +640,8 @@ Examples:
 * amount owed by a specific customer
 * total outstanding debt
 
+Balances combine `customer_debt` entries, unpaid portions of credit `sale` events (`amount - paid_amount`), and `debt_payment` repayments across active events.
+
 The exact query parser/LLM implementation is an implementation detail. The final result must come from the database and business logic rather than from an LLM's unsupported assumptions.
 
 ---
@@ -591,10 +680,14 @@ Example:
 }
 ```
 
+Errors may optionally include an `error.details` object with machine-readable context (for example, `INSUFFICIENT_STOCK` includes `item`, `available`, `requested`, and `unit`).
+
 Suggested error codes:
 
 * `VALIDATION_ERROR`
 * `NOT_FOUND`
+* `INSUFFICIENT_STOCK`
+* `IDEMPOTENCY_CONFLICT`
 * `INVALID_REQUEST`
 * `NEEDS_CLARIFICATION`
 * `INTERNAL_ERROR`

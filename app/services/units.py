@@ -1,13 +1,9 @@
 from __future__ import annotations
 
-from decimal import Decimal
-from typing import Any
-
 from sqlalchemy.orm import Session
 
-from app.models import Event, active_events_query
+from app.services.inventory import load_inventory_state
 from app.services.normalization import (
-    decimal_from_value,
     normalize_item_name,
     normalize_key,
 )
@@ -96,36 +92,7 @@ def get_stocked_item_names(
     exclude_event_id: str | None = None,
 ) -> list[str]:
     """Return display names of items with on-hand quantity > 0 for this business."""
-    stmt = active_events_query(business_id).where(
-        Event.event_type.in_(("purchase", "sale", "inventory_adjustment")),
-    )
-    if exclude_event_id is not None:
-        stmt = stmt.where(Event.id != exclude_event_id)
-    events = list(db.scalars(stmt).all())
-    tracked: dict[str, dict[str, Any]] = {}
-    for event in events:
-        if not isinstance(event.data, dict):
-            continue
-        raw_item = event.data.get("item")
-        if not isinstance(raw_item, str) or not raw_item.strip():
-            continue
-        name = raw_item.strip()
-        norm_key = normalize_item_name(name)
-        entry = tracked.setdefault(
-            norm_key,
-            {"name": name, "from_purchase": False, "quantity": Decimal("0")},
-        )
-        if event.event_type == "purchase" and not entry["from_purchase"]:
-            entry["name"] = name
-            entry["from_purchase"] = True
-        qty = decimal_from_value(event.data.get("quantity"))
-        if event.event_type == "purchase":
-            entry["quantity"] += qty
-        elif event.event_type == "sale":
-            entry["quantity"] -= qty
-        elif event.event_type == "inventory_adjustment":
-            entry["quantity"] += qty
-
-    in_stock = [entry["name"] for entry in tracked.values() if entry["quantity"] > 0]
+    inventory = load_inventory_state(db, business_id, exclude_event_id=exclude_event_id)
+    in_stock = [str(entry["item"]) for entry in inventory.values() if entry["quantity"] > 0]
     in_stock.sort(key=lambda s: (s.lower(), s))
     return in_stock
