@@ -2,12 +2,13 @@ from typing import Any
 
 from app.services.events.base import reject_if, require_fields
 from app.services.normalization import (
-    as_number,
     as_non_empty_string,
     format_number,
     normalize_currency,
     normalize_date,
     optional_string,
+    quantity_to_json,
+    to_decimal,
 )
 
 
@@ -25,10 +26,12 @@ class PurchaseHandler:
             },
         )
         item = as_non_empty_string(data.get("item"), "item")
-        quantity = as_number(data.get("quantity"), "quantity")
-        amount = as_number(data.get("amount"), "amount")
-        reject_if(quantity <= 0, "Quantity must be greater than zero.")
-        reject_if(amount <= 0, "Amount must be greater than zero.")
+        quantity_dec = to_decimal(data.get("quantity"), "quantity")
+        amount_dec = to_decimal(data.get("amount"), "amount")
+        reject_if(quantity_dec <= 0, "Quantity must be greater than zero.")
+        reject_if(amount_dec <= 0, "Amount must be greater than zero.")
+        quantity = quantity_to_json(quantity_dec)
+        amount = quantity_to_json(amount_dec)
 
         normalized = dict(data)
         normalized.update(

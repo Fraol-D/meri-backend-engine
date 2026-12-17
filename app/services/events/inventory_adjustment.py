@@ -3,10 +3,11 @@ from typing import Any
 from app.errors import NeedsClarification
 from app.services.events.base import reject_if, require_fields
 from app.services.normalization import (
-    as_number,
     as_non_empty_string,
     format_number,
     normalize_date,
+    quantity_to_json,
+    to_decimal,
 )
 from app.services.units import (
     has_exact_stocked_item,
@@ -34,9 +35,10 @@ class InventoryAdjustmentHandler:
             },
         )
         item = as_non_empty_string(data.get("item"), "item")
-        quantity = as_number(data.get("quantity"), "quantity")
+        quantity_dec = to_decimal(data.get("quantity"), "quantity")
         reason = as_non_empty_string(data.get("reason"), "reason")
-        reject_if(quantity == 0, "Quantity must not be zero.")
+        reject_if(quantity_dec == 0, "Quantity must not be zero.")
+        quantity = quantity_to_json(quantity_dec)
 
         if is_unit_word(item) and not has_exact_stocked_item(item, stocked_items or []):
             raise NeedsClarification(

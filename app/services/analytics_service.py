@@ -1,11 +1,17 @@
-from sqlalchemy.ext.asyncio import AsyncSession
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 from sqlalchemy import select, func
-from datetime import datetime
+from app import business_time
 from app.models.ledger import EventLog
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
 
 async def execute_deterministic_query(db: AsyncSession, business_id: str, query_str: str) -> dict:
     q = query_str.lower()
-    today_str = datetime.utcnow().strftime("%Y-%m-%d")
+    today_str = business_time.business_today().isoformat()
 
     if "sell" in q or "sold" in q or "sale" in q:
         stmt = select(func.sum(EventLog.amount)).where(

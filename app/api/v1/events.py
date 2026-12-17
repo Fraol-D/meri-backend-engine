@@ -8,6 +8,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.v1.dependencies import get_authenticated_business_id
+from app.business_time import to_business_date
 from app.db import get_db
 from app.errors import AppError, NotFoundError, ValidationFailed
 from app.models import Event, active_events_query, utcnow
@@ -113,8 +114,10 @@ def _parse_iso_date_param(raw_value: str | None, field: str) -> date | None:
 def _event_date_value(event: Event) -> str:
     if isinstance(event.data, dict):
         raw = event.data.get("date")
-        if isinstance(raw, str):
+        if isinstance(raw, str) and raw.strip():
             return raw.strip()
+    if event.created_at is not None:
+        return to_business_date(event.created_at).isoformat()
     return ""
 
 

@@ -16,10 +16,11 @@ from app.services.normalization import (
     quantity_to_json,
 )
 
-STOCK_EVENT_TYPES = ("purchase", "sale", "inventory_adjustment")
+STOCK_EVENT_TYPES = ("purchase", "sale", "sale_return", "inventory_adjustment")
 _NAME_PRIORITY = {
     "purchase": 2,
     "inventory_adjustment": 1,
+    "sale_return": 0,
     "sale": 0,
 }
 _MIN_UTC = datetime.min.replace(tzinfo=timezone.utc)
@@ -40,7 +41,7 @@ def compute_inventory_state(
 ) -> dict[str, dict[str, Any]]:
     """Compute current stock per normalized item name over active events.
 
-    Quantity per item = purchases + inventory_adjustments - sales.
+    Quantity per item = purchases + inventory_adjustments + sale_returns - sales.
     An item is marked ``tracked=True`` iff it has at least one active purchase
     or inventory_adjustment event.
     """
@@ -103,6 +104,8 @@ def compute_inventory_state(
         elif event.event_type == "inventory_adjustment":
             entry["quantity"] += qty
             entry["tracked"] = True
+        elif event.event_type == "sale_return":
+            entry["quantity"] += qty
         elif event.event_type == "sale":
             entry["quantity"] -= qty
 
@@ -125,8 +128,10 @@ def load_inventory_state(
 def sale_edit_can_reduce_stock(
     existing_data: dict[str, Any] | None,
     updated_data: dict[str, Any],
+    *,
+    event_type: str = "sale",
 ) -> bool:
-    """Return True iff editing a sale can reduce stock further (qty increase or item change)."""
+    """Return True iff editing a sale or sale_return can reduce stock further."""
     raw_new_item = updated_data.get("item")
     if not isinstance(raw_new_item, str) or not raw_new_item.strip():
         return False
@@ -140,6 +145,8 @@ def sale_edit_can_reduce_stock(
 
     old_qty = decimal_from_value(existing_data.get("quantity"))
     new_qty = decimal_from_value(updated_data.get("quantity"))
+    if event_type == "sale_return":
+        return new_qty < old_qty
     return new_qty > old_qty
 
 
