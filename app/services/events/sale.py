@@ -1,5 +1,6 @@
 from typing import Any
 
+from app.errors import NeedsClarification
 from app.services.events.base import reject_if, require_fields
 from app.services.normalization import (
     as_number,
@@ -9,12 +10,22 @@ from app.services.normalization import (
     normalize_date,
     optional_string,
 )
+from app.services.units import (
+    has_exact_stocked_item,
+    is_unit_word,
+    unit_item_clarification_message,
+)
 
 
 class SaleHandler:
     event_type = "sale"
 
-    def validate(self, data: dict[str, Any]) -> dict[str, Any]:
+    def validate(
+        self,
+        data: dict[str, Any],
+        *,
+        stocked_items: list[str] | None = None,
+    ) -> dict[str, Any]:
         require_fields(
             data,
             ["item", "quantity", "amount"],
@@ -30,6 +41,12 @@ class SaleHandler:
         reject_if(quantity <= 0, "Quantity must be greater than zero.")
         reject_if(amount <= 0, "Amount must be greater than zero.")
 
+        if is_unit_word(item) and not has_exact_stocked_item(item, stocked_items or []):
+            raise NeedsClarification(
+                unit_item_clarification_message(self.event_type, stocked_items or []),
+                ["item"],
+            )
+
         normalized = dict(data)
         normalized.update(
             {
@@ -41,6 +58,8 @@ class SaleHandler:
                 "date": normalize_date(data.get("date")),
             }
         )
+        if "unit" in data:
+            normalized["unit"] = optional_string(data.get("unit"), "unit")
         return normalized
 
     def success_message(self, data: dict[str, Any]) -> str:

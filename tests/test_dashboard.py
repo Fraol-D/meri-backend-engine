@@ -58,10 +58,10 @@ def test_dashboard_empty_state_for_new_tenant(client):
     body = response.json()
 
     assert body == {
-        "sales_today": {"amount": 0.0, "currency": "ETB", "count": 0},
-        "expenses_today": {"amount": 0.0, "currency": "ETB", "count": 0},
-        "customer_debt": {"total": 0.0, "currency": "ETB", "customers": []},
-        "inventory": {"total_items": 0, "low_stock_count": 0, "items": []},
+        "sales_today": {"amount": 0, "currency": "ETB", "count": 0},
+        "expenses_today": {"amount": 0, "currency": "ETB", "count": 0},
+        "customer_debt": {"total": 0, "currency": "ETB", "customers": []},
+        "inventory": {"total_items": 0, "low_stock_count": 0, "items": [], "all_items": []},
         "recent_activity": [],
     }
 
@@ -512,12 +512,16 @@ def test_mixed_currencies_in_sales_today_triggers_clarification(client):
     )
 
     response = get_dashboard(client, sub=sub)
-    assert response.status_code == 400
+    assert response.status_code == 200
     body = response.json()
-    assert body["success"] is False
-    assert body["status"] == "needs_clarification"
-    assert body["error"]["code"] == "NEEDS_CLARIFICATION"
-    assert "currency" in body["missing_fields"]
+    assert body["sales_today"]["amount"] == 1200
+    assert body["sales_today"]["currency"] == "ETB"
+    assert body["sales_today"]["count"] == 1
+    assert body["currency_breakdown"] == {
+        "sales_today": {"ETB": 1200, "USD": 50},
+        "expenses_today": {},
+        "customer_debt": {},
+    }
 
 
 def test_sales_on_different_days_with_different_currencies_do_not_conflict(client):
@@ -583,12 +587,16 @@ def test_mixed_currencies_in_expenses_today_triggers_clarification(client):
     )
 
     response = get_dashboard(client, sub=sub)
-    assert response.status_code == 400
+    assert response.status_code == 200
     body = response.json()
-    assert body["success"] is False
-    assert body["status"] == "needs_clarification"
-    assert body["error"]["code"] == "NEEDS_CLARIFICATION"
-    assert "currency" in body["missing_fields"]
+    assert body["expenses_today"]["amount"] == 500
+    assert body["expenses_today"]["currency"] == "ETB"
+    assert body["expenses_today"]["count"] == 1
+    assert body["currency_breakdown"] == {
+        "sales_today": {},
+        "expenses_today": {"ETB": 500, "USD": 20},
+        "customer_debt": {},
+    }
 
 
 def test_mixed_currencies_in_customer_debt_triggers_clarification_for_single_customer(client):
@@ -629,12 +637,18 @@ def test_mixed_currencies_in_customer_debt_triggers_clarification_for_single_cus
     )
 
     response = get_dashboard(client, sub=sub)
-    assert response.status_code == 400
+    assert response.status_code == 200
     body = response.json()
-    assert body["success"] is False
-    assert body["status"] == "needs_clarification"
-    assert body["error"]["code"] == "NEEDS_CLARIFICATION"
-    assert "currency" in body["missing_fields"]
+    assert body["customer_debt"]["total"] == 800
+    assert body["customer_debt"]["currency"] == "ETB"
+    assert body["customer_debt"]["customers"] == [
+        {"customer": "Hana", "amount": 800, "currency": "ETB"}
+    ]
+    assert body["currency_breakdown"] == {
+        "sales_today": {},
+        "expenses_today": {},
+        "customer_debt": {"ETB": 800, "USD": 50},
+    }
 
 
 def test_mixed_currencies_in_customer_debt_triggers_clarification_for_multiple_customers(client):
@@ -675,12 +689,18 @@ def test_mixed_currencies_in_customer_debt_triggers_clarification_for_multiple_c
     )
 
     response = get_dashboard(client, sub=sub)
-    assert response.status_code == 400
+    assert response.status_code == 200
     body = response.json()
-    assert body["success"] is False
-    assert body["status"] == "needs_clarification"
-    assert body["error"]["code"] == "NEEDS_CLARIFICATION"
-    assert "currency" in body["missing_fields"]
+    assert body["customer_debt"]["total"] == 1000
+    assert body["customer_debt"]["currency"] == "ETB"
+    assert body["customer_debt"]["customers"] == [
+        {"customer": "Abebe", "amount": 1000, "currency": "ETB"}
+    ]
+    assert body["currency_breakdown"] == {
+        "sales_today": {},
+        "expenses_today": {},
+        "customer_debt": {"ETB": 1000, "USD": 80},
+    }
 
 
 def test_dashboard_aggregates_consistent_non_default_currency(client):
@@ -757,3 +777,89 @@ def test_dashboard_aggregates_consistent_non_default_currency(client):
     assert body["customer_debt"]["customers"][0]["customer"] == "John"
     assert body["customer_debt"]["customers"][0]["amount"] == 200.0
     assert body["customer_debt"]["customers"][0]["currency"] == "USD"
+    assert "currency_breakdown" not in body
+
+
+def test_inventory_all_items_lists_every_item_sorted_by_name(client):
+    sub = "all_items_merchant"
+    today_str = business_today().isoformat()
+
+    # Healthy stock (> 10): Shoes (34), Jacket (25)
+    # Low stock (<= 10): Belt (4)
+    for item, qty, amount in (("Shoes", 34, 153000), ("Jacket", 25, 50000), ("Belt", 4, 1200)):
+        resp = post_event(
+            client,
+            {
+                "business_id": "ignored",
+                "language": "en",
+                "event_type": "purchase",
+                "data": {"item": item, "quantity": qty, "amount": amount, "currency": "ETB", "date": today_str},
+            },
+            sub=sub,
+        )
+        assert resp.status_code == 201
+
+    response = get_dashboard(client, sub=sub)
+    assert response.status_code == 200
+    inv = response.json()["inventory"]
+
+    assert inv["total_items"] == 3
+    assert inv["low_stock_count"] == 1
+    assert inv["items"] == [{"item": "Belt", "quantity": 4, "unit": "units"}]
+    assert inv["all_items"] == [
+        {"item": "Belt", "quantity": 4, "unit": "units"},
+        {"item": "Jacket", "quantity": 25, "unit": "units"},
+        {"item": "Shoes", "quantity": 34, "unit": "units"},
+    ]
+
+
+def test_inventory_all_items_populated_when_only_healthy_stock_exists(client):
+    sub = "healthy_stock_only_merchant"
+    today_str = business_today().isoformat()
+
+    resp = post_event(
+        client,
+        {
+            "business_id": "ignored",
+            "language": "en",
+            "event_type": "purchase",
+            "data": {"item": "Shoes", "quantity": 34, "amount": 153000, "currency": "ETB", "date": today_str},
+        },
+        sub=sub,
+    )
+    assert resp.status_code == 201
+
+    inv = get_dashboard(client, sub=sub).json()["inventory"]
+    assert inv["total_items"] == 1
+    assert inv["low_stock_count"] == 0
+    assert inv["items"] == []
+    assert inv["all_items"] == [{"item": "Shoes", "quantity": 34, "unit": "units"}]
+
+
+def test_mixed_currencies_without_etb_uses_most_used_currency(client):
+    sub = "usd_eur_merchant"
+    today_str = business_today().isoformat()
+
+    for amount, currency in ((10, "USD"), (25, "USD"), (100, "EUR")):
+        resp = post_event(
+            client,
+            {
+                "business_id": "ignored",
+                "language": "en",
+                "event_type": "sale",
+                "data": {"item": "shirt", "quantity": 1, "amount": amount, "currency": currency, "date": today_str},
+            },
+            sub=sub,
+        )
+        assert resp.status_code == 201
+
+    response = get_dashboard(client, sub=sub)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["sales_today"] == {"amount": 35, "currency": "USD", "count": 2}
+    assert body["currency_breakdown"] == {
+        "sales_today": {"EUR": 100, "USD": 35},
+        "expenses_today": {},
+        "customer_debt": {},
+    }
+

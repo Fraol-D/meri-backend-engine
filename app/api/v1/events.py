@@ -51,7 +51,9 @@ def create_event(
 ) -> EventSuccessResponse:
     payload.business_id = business_id
     cleaned_key = normalize_idempotency_key(idempotency_key)
-    handler, clean_business_id, clean_language, normalized = validate_event_request(payload)
+    handler, clean_business_id, clean_language, normalized = validate_event_request(
+        payload, db=db
+    )
 
     event_id = (
         idempotent_event_id(clean_business_id, cleaned_key)

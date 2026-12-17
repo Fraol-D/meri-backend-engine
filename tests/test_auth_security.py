@@ -575,3 +575,52 @@ def test_user_cannot_write_events_into_another_user_business(client, session_fac
     assert query_a.status_code == 200
     assert query_a.json()["result"]["amount"] == 5000
 
+
+def test_wrong_audience_is_rejected(client):
+    token = make_test_token(sub=USER_A_UUID, aud="wrong-audience")
+    response = client.post(
+        "/api/v1/query",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"business_id": "ignored", "language": "en", "query": "How much did I sell today?"},
+    )
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "UNAUTHORIZED"
+
+
+def test_missing_audience_is_rejected(client):
+    token = make_test_token(sub=USER_A_UUID, aud=None)
+    response = client.post(
+        "/api/v1/query",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"business_id": "ignored", "language": "en", "query": "How much did I sell today?"},
+    )
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "UNAUTHORIZED"
+
+
+def test_correct_audience_succeeds_and_respects_setting(client):
+    default_token = make_test_token(sub=USER_A_UUID, aud="authenticated")
+    ok = client.post(
+        "/api/v1/query",
+        headers={"Authorization": f"Bearer {default_token}"},
+        json={"business_id": "ignored", "language": "en", "query": "How much did I sell today?"},
+    )
+    assert ok.status_code == 200
+
+    settings.supabase_jwt_audience = "custom-aud"
+    rejected_old = client.post(
+        "/api/v1/query",
+        headers={"Authorization": f"Bearer {default_token}"},
+        json={"business_id": "ignored", "language": "en", "query": "How much did I sell today?"},
+    )
+    assert rejected_old.status_code == 401
+
+    custom_token = make_test_token(sub=USER_A_UUID, aud="custom-aud")
+    accepted_custom = client.post(
+        "/api/v1/query",
+        headers={"Authorization": f"Bearer {custom_token}"},
+        json={"business_id": "ignored", "language": "en", "query": "How much did I sell today?"},
+    )
+    assert accepted_custom.status_code == 200
+
+

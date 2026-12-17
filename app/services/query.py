@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import date, timedelta
+from decimal import Decimal
 from typing import Any, Literal
 
 from sqlalchemy import select
@@ -11,13 +12,28 @@ from sqlalchemy.orm import Session
 from app.business_time import business_today
 from app.errors import NeedsClarification
 from app.models import Event
-from app.services.normalization import DEFAULT_CURRENCY, format_money, format_number, normalize_key
+from app.services.normalization import (
+    DEFAULT_CURRENCY,
+    decimal_from_value,
+    format_money,
+    format_number,
+    money_to_json,
+    normalize_item_name,
+    normalize_key,
+    plural_token,
+    quantity_to_json,
+    singular_token,
+)
 
 PeriodKind = Literal["today", "week", "month", "all"]
 
 UNCLEAR_QUERY_MESSAGE = (
     "I could not tell what you want to know. Try asking about sales, expenses, "
     "inventory, or money a customer owes you."
+)
+
+ENGLISH_ONLY_QUERY_MESSAGE = (
+    "Query interpretation currently supports English only. Please ask in English."
 )
 
 UNSUPPORTED_PERIOD_MESSAGE = (
@@ -38,6 +54,9 @@ RESERVED_ITEM_WORDS = {
     "left",
     "cost",
     "costs",
+    "value",
+    "worth",
+    "valued",
     "owe",
     "owes",
     "owed",
@@ -54,6 +73,9 @@ RESERVED_ITEM_WORDS = {
     "bought",
     "buying",
     "stock",
+    "inventory",
+    "goods",
+    "items",
     "money",
     "amount",
     "how",
@@ -70,6 +92,14 @@ RESERVED_ITEM_WORDS = {
     "me",
     "my",
     "i",
+    "the",
+    "a",
+    "an",
+    "all",
+    "total",
+    "current",
+    "remaining",
+    "our",
 }
 
 CUSTOMER_STOPWORDS = {
@@ -85,25 +115,6 @@ CUSTOMER_STOPWORDS = {
     "i",
     "we",
 }
-
-_SINGULAR_WORD_ENDINGS = ("ss", "us", "is", "ws")
-
-# Whole words that only look like regular plurals. Do not stem these.
-_DO_NOT_SINGULARIZE = frozenset(
-    {
-        "shorts",
-        "glasses",
-        "jeans",
-        "goods",
-        "pants",
-        "trousers",
-        "scissors",
-        "clothes",
-        "series",
-        "species",
-        "news",
-    }
-)
 
 _UNSUPPORTED_PERIOD_RE = re.compile(
     r"("
@@ -126,6 +137,9 @@ _UNSUPPORTED_PERIOD_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+
+# Backwards-compatible alias
+_normalize_item_name = normalize_item_name
 
 
 @dataclass(frozen=True)
@@ -188,47 +202,13 @@ def _detect_customer(original: str) -> str | None:
     return name
 
 
-def _singular_token(token: str) -> str | None:
-    if token in _DO_NOT_SINGULARIZE:
-        return None
-    if len(token) <= 3 or not token.endswith("s") or token.endswith(_SINGULAR_WORD_ENDINGS):
-        return None
-    return token[:-1]
-
-
-def _plural_token(token: str) -> str | None:
-    if token.endswith("s") or len(token) <= 3:
-        return None
-    plural = token + "s"
-    if plural in _DO_NOT_SINGULARIZE:
-        return None
-    return plural
-
-
-def _normalize_item_name(name: str) -> str:
-    """Fold a regular trailing plural on the last word.
-
-    `shirts` matches `shirt`. Words that are not regular plurals, including
-    `shorts`, stay unchanged.
-    """
-    key = normalize_key(name)
-    parts = key.split(" ")
-    if not parts:
-        return key
-    singular = _singular_token(parts[-1])
-    if singular is None:
-        return key
-    parts[-1] = singular
-    return " ".join(parts)
-
-
 def _item_mentions(item_key: str) -> list[str]:
     parts = item_key.split(" ")
     if not parts or not parts[-1]:
         return []
     mentions = [item_key]
     last = parts[-1]
-    for variant in (_plural_token(last), _singular_token(last)):
+    for variant in (plural_token(last), singular_token(last)):
         if variant:
             mentions.append(" ".join([*parts[:-1], variant]))
     return mentions
@@ -262,6 +242,15 @@ def _detect_item(text: str, known_items: list[str]) -> str | None:
         item = re.sub(r"\b(did|do|have|left|in|stock|i)\b", "", item).strip()
         if item and normalize_key(item) not in RESERVED_ITEM_WORDS:
             return item
+    val_match = re.search(
+        r"\b(?:my|the|our)\s+([a-z0-9][a-z0-9\s-]{0,30}?)\s+(?:stock|inventory)\b",
+        text,
+    )
+    if val_match:
+        candidate = val_match.group(1).strip()
+        tokens = normalize_key(candidate).split()
+        if tokens and all(tok not in RESERVED_ITEM_WORDS for tok in tokens):
+            return candidate
     return None
 
 
@@ -278,10 +267,6 @@ def parse_query(
     original = query.strip()
     if not original:
         raise NeedsClarification("What would you like to know?", ["query"])
-    if not _is_english(language):
-        raise _unclear(
-            "Query interpretation currently supports English only. Please ask in English."
-        )
     if _unsupported_period(original):
         raise NeedsClarification(UNSUPPORTED_PERIOD_MESSAGE, ["period"])
 
@@ -294,8 +279,18 @@ def parse_query(
     purchase = bool(re.search(r"\b(bought|buy|buying|purchase|purchases|purchased)\b", text))
     expense_core = bool(re.search(r"\b(spent|spend|spending|expense|expenses)\b", text))
     cost_word = bool(re.search(r"\bcosts?\b", text))
-    # "cost of my purchases" is a purchase question, not an operating expense.
-    expense = expense_core or (cost_word and not purchase)
+    inventory_value_subject = bool(
+        re.search(r"\b(inventory|stock|on hand|goods|items left)\b", text)
+    )
+    value_word = bool(re.search(r"\b(cost|costs|value|worth|valued)\b", text))
+    inventory_value = (
+        inventory_value_subject
+        and value_word
+        and not purchase
+        and not expense_core
+    )
+    # "cost of my purchases" is a purchase question; "inventory cost" is inventory_value.
+    expense = expense_core or (cost_word and not purchase and not inventory_value)
     inventory = bool(
         re.search(r"\b(in stock|on hand|inventory)\b", text)
         or re.search(r"\bhave left\b", text)
@@ -335,7 +330,9 @@ def parse_query(
     signals: list[str] = []
     if they_owe_me and debt_word:
         signals.append("customer_debt")
-    if inventory and not leftover_sales:
+    if inventory_value:
+        signals.append("inventory_value")
+    elif inventory and not leftover_sales:
         signals.append("inventory_quantity")
     if sales:
         signals.append("sales_total")
@@ -343,7 +340,7 @@ def parse_query(
         signals.append("expenses_total")
     if purchase:
         signals.append("purchases_total")
-    if top and (expense or expense_core or cost_word):
+    if top and (expense or expense_core or (cost_word and not inventory_value)):
         signals.append("expenses_top")
 
     # "how many X did I sell" is a sales question, not on-hand inventory.
@@ -355,11 +352,15 @@ def parse_query(
 
     unique = list(dict.fromkeys(signals))
     if len(unique) != 1:
+        if not _is_english(language):
+            raise _unclear(ENGLISH_ONLY_QUERY_MESSAGE)
         raise _unclear()
 
     query_type = unique[0]
     if query_type == "inventory_quantity" and not item:
         raise NeedsClarification("Which item do you want the quantity for?", ["item"])
+    if query_type == "inventory_value":
+        return QueryIntent(query_type=query_type, item=item)
     if query_type == "customer_debt":
         return QueryIntent(query_type=query_type, customer=customer)
     if query_type in {"sales_total", "purchases_total"}:
@@ -387,11 +388,8 @@ def _in_period(event: Event, start: date | None, end: date | None) -> bool:
     return True
 
 
-def _as_amount(value: Any) -> float:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return 0.0
+def _as_amount(value: Any) -> Decimal:
+    return decimal_from_value(value)
 
 
 def _require_single_currency(currencies: set[str]) -> str:
@@ -404,7 +402,7 @@ def _require_single_currency(currencies: set[str]) -> str:
 
 def _event_currency(event: Event) -> str:
     if isinstance(event.data, dict) and event.data.get("currency"):
-        return str(event.data["currency"]).upper()
+        return str(event.data["currency"]).strip().upper() or DEFAULT_CURRENCY
     return DEFAULT_CURRENCY
 
 
@@ -450,32 +448,38 @@ def _known_items(events: list[Event]) -> list[str]:
     return items
 
 
-def _sum_amounts(events: list[Event], event_type: str, start: date | None, end: date | None, item: str | None = None) -> tuple[float, list[Event]]:
+def _sum_amounts(
+    events: list[Event],
+    event_type: str,
+    start: date | None,
+    end: date | None,
+    item: str | None = None,
+) -> tuple[Decimal, list[Event]]:
     matched: list[Event] = []
-    total = 0.0
-    item_key = _normalize_item_name(item) if item else None
+    total = Decimal("0")
+    item_key = normalize_item_name(item) if item else None
     for event in events:
         if event.event_type != event_type or not _in_period(event, start, end):
             continue
         if item_key:
             event_item = event.data.get("item") if isinstance(event.data, dict) else None
-            if not isinstance(event_item, str) or _normalize_item_name(event_item) != item_key:
+            if not isinstance(event_item, str) or normalize_item_name(event_item) != item_key:
                 continue
         matched.append(event)
         total += _as_amount(event.data.get("amount"))
     return total, matched
 
 
-def _inventory_quantity(events: list[Event], item: str) -> float:
+def _inventory_quantity(events: list[Event], item: str) -> Decimal:
     """On-hand quantity for one item, matched by conservative item normalization.
 
     purchase +quantity, sale -quantity, inventory_adjustment +signed quantity.
     """
-    item_key = _normalize_item_name(item)
-    quantity = 0.0
+    item_key = normalize_item_name(item)
+    quantity = Decimal("0")
     for event in events:
         event_item = event.data.get("item") if isinstance(event.data, dict) else None
-        if not isinstance(event_item, str) or _normalize_item_name(event_item) != item_key:
+        if not isinstance(event_item, str) or normalize_item_name(event_item) != item_key:
             continue
         qty = _as_amount(event.data.get("quantity"))
         if event.event_type == "purchase":
@@ -485,6 +489,146 @@ def _inventory_quantity(events: list[Event], item: str) -> float:
         elif event.event_type == "inventory_adjustment":
             quantity += qty
     return quantity
+
+
+def _compute_inventory_value(events: list[Event], item_filter: str | None = None) -> dict[str, Any]:
+    """Compute inventory value at weighted-average purchase cost per item."""
+    filter_key = normalize_item_name(item_filter) if item_filter else None
+    tracked: dict[str, dict[str, Any]] = {}
+
+    for event in events:
+        if event.event_type not in {"purchase", "sale", "inventory_adjustment"}:
+            continue
+        if not isinstance(event.data, dict):
+            continue
+        raw_item = event.data.get("item")
+        if not isinstance(raw_item, str) or not raw_item.strip():
+            continue
+        name = raw_item.strip()
+        norm_key = normalize_item_name(name)
+        if filter_key and norm_key != filter_key:
+            continue
+
+        entry = tracked.setdefault(
+            norm_key,
+            {
+                "item": name,
+                "from_purchase": False,
+                "on_hand": Decimal("0"),
+                "purchase_amount": {},
+                "purchase_qty": {},
+            },
+        )
+        if event.event_type == "purchase" and not entry["from_purchase"]:
+            entry["item"] = name
+            entry["from_purchase"] = True
+
+        qty = _as_amount(event.data.get("quantity"))
+        if event.event_type == "purchase":
+            entry["on_hand"] += qty
+            if qty > 0:
+                curr = _event_currency(event)
+                amt = _as_amount(event.data.get("amount"))
+                entry["purchase_amount"][curr] = entry["purchase_amount"].get(curr, Decimal("0")) + amt
+                entry["purchase_qty"][curr] = entry["purchase_qty"].get(curr, Decimal("0")) + qty
+        elif event.event_type == "sale":
+            entry["on_hand"] -= qty
+        elif event.event_type == "inventory_adjustment":
+            entry["on_hand"] += qty
+
+    valued_items: list[dict[str, Any]] = []
+    unknown_cost_items: list[dict[str, Any]] = []
+    totals_by_currency: dict[str, Decimal] = {}
+    currency_item_counts: dict[str, int] = {}
+
+    sorted_entries = sorted(tracked.values(), key=lambda e: (e["item"].lower(), e["item"]))
+    for entry in sorted_entries:
+        on_hand: Decimal = entry["on_hand"]
+        if on_hand <= 0:
+            continue
+        purchase_qty_map: dict[str, Decimal] = {
+            c: q for c, q in entry["purchase_qty"].items() if q > 0
+        }
+        if not purchase_qty_map:
+            unknown_cost_items.append(
+                {
+                    "item": entry["item"],
+                    "quantity": quantity_to_json(on_hand),
+                    "unit_cost": None,
+                    "total_cost": None,
+                    "currency": None,
+                    "cost_known": False,
+                }
+            )
+            continue
+
+        if DEFAULT_CURRENCY in purchase_qty_map:
+            item_curr = DEFAULT_CURRENCY
+        else:
+            item_curr = min(purchase_qty_map.items(), key=lambda kv: (-kv[1], kv[0]))[0]
+
+        total_purchase_amt = entry["purchase_amount"][item_curr]
+        total_purchase_qty = purchase_qty_map[item_curr]
+        unit_cost = total_purchase_amt / total_purchase_qty
+        item_value = (on_hand * total_purchase_amt) / total_purchase_qty
+
+        totals_by_currency[item_curr] = totals_by_currency.get(item_curr, Decimal("0")) + item_value
+        currency_item_counts[item_curr] = currency_item_counts.get(item_curr, 0) + 1
+
+        valued_items.append(
+            {
+                "item": entry["item"],
+                "quantity": quantity_to_json(on_hand),
+                "unit_cost": money_to_json(unit_cost),
+                "total_cost": money_to_json(item_value),
+                "currency": item_curr,
+                "cost_known": True,
+            }
+        )
+
+    if not totals_by_currency:
+        primary_currency = DEFAULT_CURRENCY
+        total_value = Decimal("0")
+    elif DEFAULT_CURRENCY in totals_by_currency:
+        primary_currency = DEFAULT_CURRENCY
+        total_value = totals_by_currency[DEFAULT_CURRENCY]
+    else:
+        primary_currency = min(currency_item_counts.items(), key=lambda kv: (-kv[1], kv[0]))[0]
+        total_value = totals_by_currency[primary_currency]
+
+    breakdown = [*valued_items, *unknown_cost_items]
+    result: dict[str, Any] = {
+        "total": money_to_json(total_value),
+        "currency": primary_currency,
+        "items": breakdown,
+        "unknown_cost_items": unknown_cost_items,
+    }
+    if item_filter:
+        result["item"] = item_filter
+    if len(totals_by_currency) > 1:
+        result["currency_totals"] = {
+            curr: money_to_json(val) for curr, val in sorted(totals_by_currency.items())
+        }
+
+    primary_valued = [x for x in valued_items if x["currency"] == primary_currency]
+    if primary_valued:
+        summary = ", ".join(f"{format_number(x['quantity'])} {x['item']}" for x in primary_valued)
+        message = f"Your inventory is worth {format_money(total_value, primary_currency)} at cost ({summary})."
+        if unknown_cost_items:
+            unk = ", ".join(f"{format_number(x['quantity'])} {x['item']}" for x in unknown_cost_items)
+            message += f" Excluded (unknown cost): {unk}."
+    elif unknown_cost_items:
+        unk = ", ".join(f"{format_number(x['quantity'])} {x['item']}" for x in unknown_cost_items)
+        message = (
+            f"Your inventory cost is unknown because no purchase cost was recorded for {unk}."
+        )
+    else:
+        if item_filter:
+            message = f"You have no {item_filter} in stock ({format_money(Decimal('0'), primary_currency)})."
+        else:
+            message = f"Your inventory is worth {format_money(Decimal('0'), primary_currency)} at cost."
+
+    return {"query_type": "inventory_value", "result": result, "message": message}
 
 
 def _customer_balances(events: list[Event]) -> dict[str, dict[str, Any]]:
@@ -500,7 +644,7 @@ def _customer_balances(events: list[Event]) -> dict[str, dict[str, Any]]:
             key,
             {
                 "customer": name.strip(),
-                "amount": 0.0,
+                "amount": Decimal("0"),
                 "currencies": set(),
             },
         )
@@ -530,9 +674,9 @@ def answer_query(
     if intent.query_type == "sales_total":
         total, matched = _sum_amounts(events, "sale", start, end, intent.item)
         currency = _pick_currency(matched)
-        quantity = sum(_as_amount(event.data.get("quantity")) for event in matched)
+        quantity = sum((_as_amount(event.data.get("quantity")) for event in matched), Decimal("0"))
         result: dict[str, Any] = {
-            "amount": int(total) if float(total).is_integer() else total,
+            "amount": money_to_json(total),
             "currency": currency,
             "count": len(matched),
         }
@@ -540,7 +684,7 @@ def answer_query(
             result["period"] = period
         if intent.item:
             result["item"] = intent.item
-            result["quantity"] = int(quantity) if float(quantity).is_integer() else quantity
+            result["quantity"] = quantity_to_json(quantity)
         item_bit = f" of {intent.item}" if intent.item else ""
         message = f"You sold {format_money(total, currency)}{item_bit}{_period_phrase(intent.period_kind)}."
         return {"query_type": "sales_total", "result": result, "message": message}
@@ -549,7 +693,7 @@ def answer_query(
         total, matched = _sum_amounts(events, "expense", start, end)
         currency = _pick_currency(matched)
         result = {
-            "amount": int(total) if float(total).is_integer() else total,
+            "amount": money_to_json(total),
             "currency": currency,
             "count": len(matched),
         }
@@ -562,7 +706,7 @@ def answer_query(
         total, matched = _sum_amounts(events, "purchase", start, end, intent.item)
         currency = _pick_currency(matched)
         result = {
-            "amount": int(total) if float(total).is_integer() else total,
+            "amount": money_to_json(total),
             "currency": currency,
             "count": len(matched),
         }
@@ -584,7 +728,7 @@ def answer_query(
         expenses = [
             {
                 "description": event.data.get("description"),
-                "amount": event.data.get("amount"),
+                "amount": money_to_json(_as_amount(event.data.get("amount"))),
                 "currency": event.data.get("currency") or DEFAULT_CURRENCY,
                 "date": event.data.get("date"),
             }
@@ -606,10 +750,13 @@ def answer_query(
     if intent.query_type == "inventory_quantity":
         assert intent.item is not None
         quantity = _inventory_quantity(events, intent.item)
-        qty = int(quantity) if float(quantity).is_integer() else quantity
+        qty = quantity_to_json(quantity)
         result = {"item": intent.item, "quantity": qty}
         message = f"You have {format_number(qty)} {intent.item} left."
         return {"query_type": "inventory_quantity", "result": result, "message": message}
+
+    if intent.query_type == "inventory_value":
+        return _compute_inventory_value(events, item_filter=intent.item)
 
     if intent.query_type == "customer_debt":
         balances = _customer_balances(events)
@@ -617,10 +764,10 @@ def answer_query(
             key = normalize_key(intent.customer)
             row = balances.get(
                 key,
-                {"customer": intent.customer, "amount": 0, "currencies": set()},
+                {"customer": intent.customer, "amount": Decimal("0"), "currencies": set()},
             )
-            amount = row["amount"]
-            amount_out = int(amount) if float(amount).is_integer() else amount
+            amount: Decimal = row["amount"]
+            amount_out = money_to_json(amount)
             currency = _require_single_currency(set(row.get("currencies") or []))
             result = {
                 "customer": row["customer"],
@@ -643,20 +790,20 @@ def answer_query(
                 for row in positive
             }
         )
+        positive.sort(key=lambda row: row["amount"], reverse=True)
         outstanding = [
             {
                 "customer": row["customer"],
-                "amount": int(row["amount"]) if float(row["amount"]).is_integer() else row["amount"],
+                "amount": money_to_json(row["amount"]),
                 "currency": list_currency,
             }
             for row in positive
         ]
-        outstanding.sort(key=lambda row: row["amount"], reverse=True)
-        total = sum(_as_amount(row["amount"]) for row in outstanding)
+        total = sum((row["amount"] for row in positive), Decimal("0"))
         currency = list_currency if outstanding else DEFAULT_CURRENCY
         result = {
             "customers": outstanding,
-            "total": int(total) if float(total).is_integer() else total,
+            "total": money_to_json(total),
             "currency": currency,
         }
         if outstanding:

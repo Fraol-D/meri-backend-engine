@@ -89,6 +89,7 @@ def get_authenticated_user_id(
 
     jwks_url = f"{supabase_url}/auth/v1/.well-known/jwks.json"
     expected_issuer = f"{supabase_url}/auth/v1"
+    expected_audience = settings.supabase_jwt_audience.strip() or "authenticated"
 
     try:
         header = jwt.get_unverified_header(token)
@@ -118,17 +119,28 @@ def get_authenticated_user_id(
             key,
             algorithms=["ES256"],
             issuer=expected_issuer,
+            audience=expected_audience,
             options={
                 "verify_signature": True,
                 "verify_exp": True,
                 "verify_iss": True,
-                "verify_aud": False,
+                "verify_aud": True,
             },
         )
     except (JWTError, ValueError):
         raise AuthenticationFailed("Invalid or expired authentication token.")
 
     if not isinstance(payload, dict):
+        raise AuthenticationFailed("Invalid or expired authentication token.")
+
+    aud_claim = payload.get("aud")
+    if isinstance(aud_claim, str):
+        aud_valid = aud_claim == expected_audience
+    elif isinstance(aud_claim, list):
+        aud_valid = expected_audience in aud_claim
+    else:
+        aud_valid = False
+    if not aud_valid:
         raise AuthenticationFailed("Invalid or expired authentication token.")
 
     sub = payload.get("sub")

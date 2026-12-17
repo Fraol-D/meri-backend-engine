@@ -588,3 +588,194 @@ def test_idempotency_key_allows_retry_after_commit_failure(session_factory, monk
 
     assert retried.status_code == 201
     assert event_count(session_factory) == 1
+
+
+def test_non_finite_absurd_numbers_and_booleans_are_rejected(client, session_factory):
+    bad_amounts = ["inf", "-inf", "Infinity", "-Infinity", "NaN", "nan", "1e999", 1000000000001, True, False]
+    for bad in bad_amounts:
+        response = post_event(
+            client,
+            {
+                "business_id": "bounds_shop",
+                "language": "en",
+                "event_type": "sale",
+                "data": {"item": "shirts", "quantity": 1, "amount": bad, "currency": "ETB"},
+            },
+        )
+        assert response.status_code == 400, f"expected 400 for amount={bad!r}"
+        assert response.json()["error"]["code"] == "VALIDATION_ERROR"
+
+    bad_quantities = ["inf", "-inf", "Infinity", "NaN", "1e999", 1000000001, True, False]
+    for bad in bad_quantities:
+        response = post_event(
+            client,
+            {
+                "business_id": "bounds_shop",
+                "language": "en",
+                "event_type": "purchase",
+                "data": {"item": "shirts", "quantity": bad, "amount": 100, "currency": "ETB"},
+            },
+        )
+        assert response.status_code == 400, f"expected 400 for quantity={bad!r}"
+        assert response.json()["error"]["code"] == "VALIDATION_ERROR"
+
+    bad_adj = post_event(
+        client,
+        {
+            "business_id": "bounds_shop",
+            "language": "en",
+            "event_type": "inventory_adjustment",
+            "data": {"item": "shirts", "quantity": -1000000001, "reason": "recount"},
+        },
+    )
+    assert bad_adj.status_code == 400
+    assert bad_adj.json()["error"]["code"] == "VALIDATION_ERROR"
+    assert event_count(session_factory) == 0
+
+    # Boundary values at the exact limits are accepted
+    ok_max = post_event(
+        client,
+        {
+            "business_id": "bounds_shop",
+            "language": "en",
+            "event_type": "purchase",
+            "data": {
+                "item": "shirts",
+                "quantity": 1000000000,
+                "amount": 1000000000000,
+                "currency": "ETB",
+            },
+        },
+    )
+    assert ok_max.status_code == 201
+
+
+def test_unit_word_rejected_in_sale_and_inventory_adjustment(client, session_factory):
+    # Without any stock, generic clarification is returned
+    no_stock_sale = post_event(
+        client,
+        {
+            "business_id": "unit_shop",
+            "language": "en",
+            "event_type": "sale",
+            "data": {"item": "pair", "quantity": 5, "amount": 30000, "currency": "ETB"},
+        },
+    )
+    assert no_stock_sale.status_code == 400
+    body = no_stock_sale.json()
+    assert body["status"] == "needs_clarification"
+    assert "item" in body["missing_fields"]
+    assert "Which item did you sell?" in body["message"]
+    assert event_count(session_factory) == 0
+
+    # Stock 6 items; unit-word rejection should list at most 5 stocked items
+    for name in ("Belts", "Caps", "Hats", "Jackets", "Shirts", "Shoes"):
+        r = post_event(
+            client,
+            {
+                "business_id": "unit_shop",
+                "language": "en",
+                "event_type": "purchase",
+                "data": {"item": name, "quantity": 10, "amount": 1000, "currency": "ETB"},
+            },
+        )
+        assert r.status_code == 201
+
+    before_count = event_count(session_factory)
+    bad_sale = post_event(
+        client,
+        {
+            "business_id": "unit_shop",
+            "language": "en",
+            "event_type": "sale",
+            "data": {"item": "Pairs", "quantity": 2, "amount": 500, "currency": "ETB"},
+        },
+    )
+    assert bad_sale.status_code == 400
+    bad_sale_body = bad_sale.json()
+    assert bad_sale_body["status"] == "needs_clarification"
+    assert "item" in bad_sale_body["missing_fields"]
+    assert "Belts" in bad_sale_body["message"]
+    assert "Shoes" not in bad_sale_body["message"]  # 6th item alphabetically, capped at 5
+    assert event_count(session_factory) == before_count
+
+    bad_adj = post_event(
+        client,
+        {
+            "business_id": "unit_shop",
+            "language": "en",
+            "event_type": "inventory_adjustment",
+            "data": {"item": "pcs", "quantity": -1, "reason": "damaged"},
+        },
+    )
+    assert bad_adj.status_code == 400
+    assert bad_adj.json()["status"] == "needs_clarification"
+    assert "item" in bad_adj.json()["missing_fields"]
+    assert event_count(session_factory) == before_count
+
+    # If the business actually stocks an item with that exact unit-word name, selling it is allowed
+    stock_box = post_event(
+        client,
+        {
+            "business_id": "unit_shop",
+            "language": "en",
+            "event_type": "purchase",
+            "data": {"item": "box", "quantity": 15, "amount": 750, "currency": "ETB"},
+        },
+    )
+    assert stock_box.status_code == 201
+
+    sell_box = post_event(
+        client,
+        {
+            "business_id": "unit_shop",
+            "language": "en",
+            "event_type": "sale",
+            "data": {"item": "boxes", "quantity": 3, "amount": 300, "currency": "ETB"},
+        },
+    )
+    assert sell_box.status_code == 201
+
+
+def test_sale_keeps_optional_unit_key_and_case_singular_plural_stock(client):
+    assert post_event(
+        client,
+        {
+            "business_id": "shoes_shop",
+            "language": "en",
+            "event_type": "purchase",
+            "data": {"item": "Shoes", "quantity": 34, "amount": 153000, "currency": "ETB"},
+        },
+    ).status_code == 201
+
+    sale_resp = post_event(
+        client,
+        {
+            "business_id": "shoes_shop",
+            "language": "en",
+            "event_type": "sale",
+            "data": {"item": "shoe", "quantity": 2, "amount": 12000, "currency": "ETB", "unit": "pair"},
+        },
+    )
+    assert sale_resp.status_code == 201
+    assert sale_resp.json()["event"]["data"]["unit"] == "pair"
+
+    sale_resp2 = post_event(
+        client,
+        {
+            "business_id": "shoes_shop",
+            "language": "en",
+            "event_type": "sale",
+            "data": {"item": "shoes", "quantity": 3, "amount": 18000, "currency": "ETB"},
+        },
+    )
+    assert sale_resp2.status_code == 201
+
+    q = client.post(
+        "/api/v1/query",
+        json={"business_id": "shoes_shop", "language": "en", "query": "How many shoes I have left?"},
+        headers=auth_headers("shoes_shop"),
+    )
+    assert q.status_code == 200
+    assert q.json()["result"]["quantity"] == 29
+
