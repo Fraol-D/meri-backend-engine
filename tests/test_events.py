@@ -779,3 +779,196 @@ def test_sale_keeps_optional_unit_key_and_case_singular_plural_stock(client):
     assert q.status_code == 200
     assert q.json()["result"]["quantity"] == 29
 
+
+def test_event_date_valid_past_today_missing_and_addis_timezone_boundary(
+    client, session_factory, monkeypatch
+):
+    from datetime import datetime, timezone
+    from app.business_time import BUSINESS_ZONE
+
+    # 2026-10-07 22:30 UTC is already 2026-10-08 01:30 in Africa/Addis_Ababa.
+    addis_now = datetime(2026, 10, 7, 22, 30, tzinfo=timezone.utc).astimezone(BUSINESS_ZONE)
+    monkeypatch.setattr("app.business_time.business_now", lambda: addis_now)
+
+    # Valid past dates (including leap day) and Addis today (which is tomorrow in UTC) succeed.
+    for valid_date in ("2024-02-29", "2026-09-17", "2026-10-08"):
+        resp = post_event(
+            client,
+            {
+                "business_id": "date_ok_shop",
+                "language": "en",
+                "event_type": "sale",
+                "data": {
+                    "item": "coffee",
+                    "quantity": 1,
+                    "amount": 100,
+                    "currency": "ETB",
+                    "date": valid_date,
+                },
+            },
+        )
+        assert resp.status_code == 201, valid_date
+        assert resp.json()["event"]["data"]["date"] == valid_date
+
+    # Missing or blank date keeps defaulting to Addis today.
+    for missing_payload in (
+        {"description": "rent", "amount": 500, "currency": "ETB"},
+        {"description": "water", "amount": 100, "currency": "ETB", "date": None},
+        {"description": "power", "amount": 200, "currency": "ETB", "date": "   "},
+    ):
+        resp = post_event(
+            client,
+            {
+                "business_id": "date_ok_shop",
+                "language": "en",
+                "event_type": "expense",
+                "data": missing_payload,
+            },
+        )
+        assert resp.status_code == 201
+        assert resp.json()["event"]["data"]["date"] == "2026-10-08"
+
+    # Non-event-date fields such as due_date on customer_debt are out of scope and unaffected.
+    debt_resp = post_event(
+        client,
+        {
+            "business_id": "date_ok_shop",
+            "language": "en",
+            "event_type": "customer_debt",
+            "data": {
+                "customer": "Hana",
+                "amount": 500,
+                "currency": "ETB",
+                "direction": "owed_to_business",
+                "date": "2026-10-08",
+                "due_date": "2027-01-15",
+            },
+        },
+    )
+    assert debt_resp.status_code == 201
+    assert debt_resp.json()["event"]["data"]["due_date"] == "2027-01-15"
+    assert event_count(session_factory) == 7
+
+
+def test_event_date_future_and_invalid_rejected_on_post(client, session_factory, monkeypatch):
+    from datetime import date
+
+    monkeypatch.setattr("app.business_time.business_today", lambda: date(2026, 12, 17))
+
+    expected_future = "This date is in the future. Records can only be saved for today or earlier."
+    expected_invalid = (
+        "That date isn't a real calendar date. Use YYYY-MM-DD, for example 2026-12-17."
+    )
+
+    event_templates = [
+        ("sale", {"item": "shirts", "quantity": 1, "amount": 500, "currency": "ETB"}),
+        ("expense", {"description": "rent", "amount": 500, "currency": "ETB"}),
+        ("purchase", {"item": "shirts", "quantity": 5, "amount": 1500, "currency": "ETB"}),
+        ("inventory_adjustment", {"item": "shirts", "quantity": 2, "reason": "recount"}),
+        (
+            "customer_debt",
+            {
+                "customer": "Hana",
+                "amount": 400,
+                "currency": "ETB",
+                "direction": "owed_to_business",
+            },
+        ),
+        ("debt_payment", {"customer": "Hana", "amount": 200, "currency": "ETB"}),
+    ]
+
+    for event_type, base_data in event_templates:
+        for future_date in ("2026-12-18", "2099-01-01"):
+            resp = post_event(
+                client,
+                {
+                    "business_id": "date_reject_shop",
+                    "language": "en",
+                    "event_type": event_type,
+                    "data": {**base_data, "date": future_date},
+                },
+            )
+            assert resp.status_code == 400, (event_type, future_date)
+            body = resp.json()
+            assert body["success"] is False
+            assert body["status"] == "needs_clarification"
+            assert body["missing_fields"] == ["date"]
+            assert body["message"] == expected_future
+            assert body["error"]["code"] == "NEEDS_CLARIFICATION"
+            assert body["error"]["message"] == expected_future
+
+    invalid_dates = [
+        "2026-02-30",
+        "2026-02-29",
+        "2026-13-01",
+        "Feb 30",
+        "20260917",
+        "2026-9-1",
+        "2026-12-17T10:00:00",
+        12345,
+        True,
+    ]
+    for bad_date in invalid_dates:
+        resp = post_event(
+            client,
+            {
+                "business_id": "date_reject_shop",
+                "language": "en",
+                "event_type": "sale",
+                "data": {
+                    "item": "shirts",
+                    "quantity": 1,
+                    "amount": 500,
+                    "currency": "ETB",
+                    "date": bad_date,
+                },
+            },
+        )
+        assert resp.status_code == 400, f"expected 400 for date={bad_date!r}"
+        body = resp.json()
+        assert body["success"] is False
+        assert body["status"] == "needs_clarification"
+        assert body["missing_fields"] == ["date"]
+        assert body["message"] == expected_invalid
+        assert body["error"]["code"] == "NEEDS_CLARIFICATION"
+        assert body["error"]["message"] == expected_invalid
+
+    assert event_count(session_factory) == 0
+
+
+def test_normalize_date_injectable_today_and_tzdata_fallback(monkeypatch):
+    from datetime import date, timedelta
+    from zoneinfo import ZoneInfoNotFoundError
+    import pytest
+
+    from app import business_time
+    from app.errors import NeedsClarification
+    from app.services.normalization import (
+        FUTURE_EVENT_DATE_MESSAGE,
+        INVALID_EVENT_DATE_MESSAGE,
+        normalize_date,
+    )
+
+    fixed_today = date(2026, 5, 10)
+    assert normalize_date(None, today=fixed_today) == "2026-05-10"
+    assert normalize_date("2026-05-10", today=fixed_today) == "2026-05-10"
+    assert normalize_date("2026-05-09", today=fixed_today) == "2026-05-09"
+
+    with pytest.raises(NeedsClarification) as future_exc:
+        normalize_date("2026-05-11", today=fixed_today)
+    assert future_exc.value.missing_fields == ["date"]
+    assert future_exc.value.message == FUTURE_EVENT_DATE_MESSAGE
+
+    with pytest.raises(NeedsClarification) as invalid_exc:
+        normalize_date("2026-02-30", today=fixed_today)
+    assert invalid_exc.value.missing_fields == ["date"]
+    assert invalid_exc.value.message == INVALID_EVENT_DATE_MESSAGE
+
+    def _missing_tz(_key: str):
+        raise ZoneInfoNotFoundError("tzdata missing")
+
+    monkeypatch.setattr(business_time, "ZoneInfo", _missing_tz)
+    fallback_tz = business_time._load_business_zone()
+    assert fallback_tz.utcoffset(None) == timedelta(hours=3)
+
+

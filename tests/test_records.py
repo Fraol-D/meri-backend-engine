@@ -928,3 +928,244 @@ def test_startup_migration_uses_timestamptz_and_if_not_exists_on_postgres(monkey
         f"CREATE INDEX IF NOT EXISTS {EVENTS_BUSINESS_DELETED_INDEX}" in sql
         for sql in executed_sql
     )
+
+
+def test_patch_event_date_validation_valid_future_and_invalid(
+    client, session_factory, monkeypatch
+):
+    from datetime import date
+
+    monkeypatch.setattr("app.business_time.business_today", lambda: date(2026, 12, 17))
+    sub = "patch_date_shop"
+
+    created = post_event(
+        client,
+        {
+            "business_id": "ignored",
+            "language": "en",
+            "event_type": "sale",
+            "data": {
+                "item": "Shirts",
+                "quantity": 2,
+                "amount": 1000,
+                "currency": "ETB",
+                "date": "2026-12-10",
+            },
+        },
+        sub=sub,
+    )
+    assert created.status_code == 201
+    event_id = created.json()["event"]["id"]
+
+    # Valid past date and today succeed on PATCH.
+    for valid_date in ("2026-12-01", "2026-12-17"):
+        ok = client.patch(
+            f"/api/v1/events/{event_id}",
+            headers=auth_headers(sub),
+            json={
+                "data": {
+                    "item": "Shirts",
+                    "quantity": 2,
+                    "amount": 1100,
+                    "currency": "ETB",
+                    "date": valid_date,
+                }
+            },
+        )
+        assert ok.status_code == 200, valid_date
+        assert ok.json()["event"]["data"]["date"] == valid_date
+
+    # Future date rejected on PATCH without mutating stored record.
+    future_resp = client.patch(
+        f"/api/v1/events/{event_id}",
+        headers=auth_headers(sub),
+        json={
+            "data": {
+                "item": "Shirts",
+                "quantity": 2,
+                "amount": 9999,
+                "currency": "ETB",
+                "date": "2026-12-18",
+            }
+        },
+    )
+    assert future_resp.status_code == 400
+    fbody = future_resp.json()
+    assert fbody["success"] is False
+    assert fbody["status"] == "needs_clarification"
+    assert fbody["missing_fields"] == ["date"]
+    assert fbody["message"] == (
+        "This date is in the future. Records can only be saved for today or earlier."
+    )
+
+    # Invalid dates rejected on PATCH without mutating stored record.
+    for bad_date in ("2026-02-30", "2026-13-01", "Feb 30", "20261217"):
+        bad_resp = client.patch(
+            f"/api/v1/events/{event_id}",
+            headers=auth_headers(sub),
+            json={
+                "data": {
+                    "item": "Shirts",
+                    "quantity": 2,
+                    "amount": 8888,
+                    "currency": "ETB",
+                    "date": bad_date,
+                }
+            },
+        )
+        assert bad_resp.status_code == 400, bad_date
+        bbody = bad_resp.json()
+        assert bbody["success"] is False
+        assert bbody["status"] == "needs_clarification"
+        assert bbody["missing_fields"] == ["date"]
+        assert bbody["message"] == (
+            "That date isn't a real calendar date. Use YYYY-MM-DD, for example 2026-12-17."
+        )
+
+    stored = load_event(session_factory, event_id)
+    assert stored is not None
+    assert stored.data["date"] == "2026-12-17"
+    assert stored.data["amount"] == 1100
+
+
+def test_patch_old_record_amount_without_touching_date_succeeds(
+    client, session_factory, monkeypatch
+):
+    from datetime import date
+
+    monkeypatch.setattr("app.business_time.business_today", lambda: date(2026, 12, 17))
+    sub = "legacy_date_shop"
+    biz = f"biz_{sub}"
+
+    db = session_factory()
+    try:
+        db.add_all(
+            [
+                Event(
+                    id="evt_legacy_future",
+                    business_id=biz,
+                    event_type="sale",
+                    language="en",
+                    data={
+                        "item": "Shirts",
+                        "quantity": 2,
+                        "amount": 500,
+                        "currency": "ETB",
+                        "date": "2099-05-01",
+                    },
+                ),
+                Event(
+                    id="evt_legacy_invalid",
+                    business_id=biz,
+                    event_type="expense",
+                    language="en",
+                    data={
+                        "description": "transport",
+                        "amount": 400,
+                        "currency": "ETB",
+                        "date": "2026-02-30",
+                    },
+                ),
+            ]
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    # Existing stored records stay readable and listable.
+    listed = client.get("/api/v1/events", headers=auth_headers(sub))
+    assert listed.status_code == 200
+    assert listed.json()["total"] == 2
+    assert (
+        client.get("/api/v1/events/evt_legacy_future", headers=auth_headers(sub)).status_code
+        == 200
+    )
+    assert (
+        client.get("/api/v1/events/evt_legacy_invalid", headers=auth_headers(sub)).status_code
+        == 200
+    )
+
+    # PATCH changing amount while keeping unchanged stored future date succeeds.
+    patch_future = client.patch(
+        "/api/v1/events/evt_legacy_future",
+        headers=auth_headers(sub),
+        json={
+            "data": {
+                "item": "Shirts",
+                "quantity": 2,
+                "amount": 650,
+                "currency": "ETB",
+                "date": "2099-05-01",
+            }
+        },
+    )
+    assert patch_future.status_code == 200
+    assert patch_future.json()["event"]["data"]["amount"] == 650
+    assert patch_future.json()["event"]["data"]["date"] == "2099-05-01"
+
+    # PATCH changing amount while keeping unchanged stored invalid date succeeds.
+    patch_invalid = client.patch(
+        "/api/v1/events/evt_legacy_invalid",
+        headers=auth_headers(sub),
+        json={
+            "data": {
+                "description": "transport",
+                "amount": 550,
+                "currency": "ETB",
+                "date": "2026-02-30",
+            }
+        },
+    )
+    assert patch_invalid.status_code == 200
+    assert patch_invalid.json()["event"]["data"]["amount"] == 550
+    assert patch_invalid.json()["event"]["data"]["date"] == "2026-02-30"
+
+    # PATCH changing amount while omitting date also succeeds and defaults date to today.
+    patch_omit = client.patch(
+        "/api/v1/events/evt_legacy_future",
+        headers=auth_headers(sub),
+        json={"data": {"item": "Shirts", "quantity": 2, "amount": 700, "currency": "ETB"}},
+    )
+    assert patch_omit.status_code == 200
+    assert patch_omit.json()["event"]["data"]["amount"] == 700
+    assert patch_omit.json()["event"]["data"]["date"] == "2026-12-17"
+
+    # Changing date on the legacy record to a different invalid or future date is still rejected.
+    for new_bad in ("2026-13-01", "2099-06-01"):
+        rejected = client.patch(
+            "/api/v1/events/evt_legacy_invalid",
+            headers=auth_headers(sub),
+            json={
+                "data": {
+                    "description": "transport",
+                    "amount": 999,
+                    "currency": "ETB",
+                    "date": new_bad,
+                }
+            },
+        )
+        assert rejected.status_code == 400
+        assert rejected.json()["status"] == "needs_clarification"
+        assert rejected.json()["missing_fields"] == ["date"]
+
+    still_old = load_event(session_factory, "evt_legacy_invalid")
+    assert still_old is not None
+    assert still_old.data["amount"] == 550
+    assert still_old.data["date"] == "2026-02-30"
+
+    # Fixing the legacy invalid date to a valid date succeeds.
+    fixed = client.patch(
+        "/api/v1/events/evt_legacy_invalid",
+        headers=auth_headers(sub),
+        json={
+            "data": {
+                "description": "transport",
+                "amount": 550,
+                "currency": "ETB",
+                "date": "2026-12-16",
+            }
+        },
+    )
+    assert fixed.status_code == 200
+    assert fixed.json()["event"]["data"]["date"] == "2026-12-16"
+
