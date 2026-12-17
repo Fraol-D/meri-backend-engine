@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     cors_origins: str = "*"
     supabase_url: str = ""
     supabase_jwt_secret: str = ""
+    supabase_jwt_audience: str = "authenticated"
 
 
 settings = Settings()

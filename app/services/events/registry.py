@@ -14,6 +14,7 @@ from app.services.events.expense import ExpenseHandler
 from app.services.events.inventory_adjustment import InventoryAdjustmentHandler
 from app.services.events.purchase import PurchaseHandler
 from app.services.events.sale import SaleHandler
+from app.services.units import get_stocked_item_names, is_unit_word
 
 _IDEMPOTENCY_NAMESPACE = UUID("8f1a7c4e-9a2d-4c5b-b3e1-6d4f8a9c2e10")
 
@@ -78,6 +79,8 @@ def assert_idempotent_match(
 
 def validate_event_request(
     payload: EventRequest,
+    *,
+    db: Session | None = None,
 ) -> tuple[EventHandler, str, str, dict[str, Any]]:
     business_id = payload.business_id.strip()
     if not business_id:
@@ -89,8 +92,20 @@ def validate_event_request(
         raise ValidationFailed("data must be an object.")
 
     handler = get_handler(payload.event_type.strip())
+    stocked_items: list[str] | None = None
+    if (
+        db is not None
+        and handler.event_type in {"sale", "inventory_adjustment"}
+        and isinstance(payload.data.get("item"), str)
+        and is_unit_word(payload.data["item"])
+    ):
+        stocked_items = get_stocked_item_names(db, business_id)
+
     try:
-        normalized = handler.validate(payload.data)
+        if handler.event_type in {"sale", "inventory_adjustment"}:
+            normalized = handler.validate(payload.data, stocked_items=stocked_items)
+        else:
+            normalized = handler.validate(payload.data)
     except ValueError as exc:
         raise ValidationFailed(str(exc)) from exc
     except NeedsClarification:
@@ -105,7 +120,7 @@ def process_event(
     idempotency_key: str | None = None,
 ) -> tuple[Event, str]:
     cleaned_key = normalize_idempotency_key(idempotency_key)
-    handler, business_id, language, normalized = validate_event_request(payload)
+    handler, business_id, language, normalized = validate_event_request(payload, db=db)
 
     event_id = (
         idempotent_event_id(business_id, cleaned_key)

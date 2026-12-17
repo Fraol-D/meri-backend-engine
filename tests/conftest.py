@@ -48,15 +48,16 @@ def make_test_token(
     kid: str = TEST_KID,
     iss: str = f"{TEST_SUPABASE_URL}/auth/v1",
     exp: int = 9999999999,
-    aud: str = "authenticated",
+    aud: str | None = "authenticated",
 ) -> str:
     payload = {
         "sub": sub,
-        "aud": aud,
         "iss": iss,
         "role": "authenticated",
         "exp": exp,
     }
+    if aud is not None:
+        payload["aud"] = aud
     return jwt.encode(payload, private_key_pem, algorithm="ES256", headers={"kid": kid})
 
 
@@ -68,10 +69,12 @@ def auth_headers(sub: str = "test_user") -> dict[str, str]:
 def mock_jwks_provider():
     """Automatically mock JWKS fetching across tests so real network is never touched."""
     settings.supabase_url = TEST_SUPABASE_URL
+    settings.supabase_jwt_audience = "authenticated"
     deps.jwks_cache.clear()
     deps.fetch_jwks = lambda _url: TEST_JWKS
     yield
     settings.supabase_url = TEST_SUPABASE_URL
+    settings.supabase_jwt_audience = "authenticated"
     deps.fetch_jwks = lambda _url: TEST_JWKS
     deps.jwks_cache.clear()
 

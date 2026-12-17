@@ -488,10 +488,249 @@ def test_non_english_language_needs_clarification(client):
     response = post_query(
         client,
         "business_123",
-        "How much did I sell today?",
+        "ዛሬ ስንት ሸጥኩ?",
         language="am",
     )
     assert response.status_code == 400
     body = response.json()
     assert body["success"] is False
     assert body["status"] == "needs_clarification"
+    assert "English only" in body["message"]
+
+
+def test_english_query_with_amharic_language_answers_normally(client):
+    today = business_today().isoformat()
+    resp = post_event(
+        client,
+        {
+            "business_id": "am_locale_shop",
+            "language": "am",
+            "event_type": "sale",
+            "data": {"item": "coffee", "quantity": 2, "amount": 150, "currency": "ETB", "date": today},
+        },
+    )
+    assert resp.status_code == 201
+
+    q = post_query(client, "am_locale_shop", "How much did I sell today?", language="am")
+    assert q.status_code == 200
+    body = q.json()
+    assert body["success"] is True
+    assert body["query_type"] == "sales_total"
+    assert body["result"]["amount"] == 150
+    assert body["result"]["currency"] == "ETB"
+
+
+def test_decimal_money_precision_point_one_plus_point_two(client):
+    today = business_today().isoformat()
+    for amt in (0.1, 0.2):
+        r = post_event(
+            client,
+            {
+                "business_id": "decimal_shop",
+                "language": "en",
+                "event_type": "sale",
+                "data": {"item": "candy", "quantity": 1, "amount": amt, "currency": "ETB", "date": today},
+            },
+        )
+        assert r.status_code == 201
+
+    q = post_query(client, "decimal_shop", "How much did I sell today?")
+    assert q.status_code == 200
+    assert q.json()["result"]["amount"] == 0.3
+
+    dash = client.get("/api/v1/dashboard", headers=auth_headers("decimal_shop"))
+    assert dash.status_code == 200
+    assert dash.json()["sales_today"]["amount"] == 0.3
+
+    # Verify ROUND_HALF_UP (1.005 -> 1.01) and whole-number integer output (0.4 + 0.6 -> 1)
+    assert post_event(
+        client,
+        {
+            "business_id": "round_shop",
+            "language": "en",
+            "event_type": "expense",
+            "data": {"description": "fee", "amount": 1.005, "currency": "ETB", "date": today},
+        },
+    ).status_code == 201
+    exp_q = post_query(client, "round_shop", "How much did I spend today?")
+    assert exp_q.status_code == 200
+    assert exp_q.json()["result"]["amount"] == 1.01
+
+    for amt in (0.4, 0.6):
+        assert post_event(
+            client,
+            {
+                "business_id": "whole_shop",
+                "language": "en",
+                "event_type": "sale",
+                "data": {"item": "pen", "quantity": 1, "amount": amt, "currency": "ETB", "date": today},
+            },
+        ).status_code == 201
+    whole_q = post_query(client, "whole_shop", "How much did I sell today?")
+    assert whole_q.status_code == 200
+    assert whole_q.json()["result"]["amount"] == 1
+    assert isinstance(whole_q.json()["result"]["amount"], int)
+
+
+def test_tester_shoes_conversation_replay(client, session_factory):
+    from sqlalchemy import func, select
+    from app.models import Event
+
+    def count_events():
+        db = session_factory()
+        try:
+            return db.scalar(select(func.count()).select_from(Event)) or 0
+        finally:
+            db.close()
+
+    biz = "tester_shoes_shop"
+
+    # 1. Purchase 34 Shoes for 153000 ETB
+    p = post_event(
+        client,
+        {
+            "business_id": biz,
+            "language": "en",
+            "event_type": "purchase",
+            "data": {"item": "Shoes", "quantity": 34, "amount": 153000, "currency": "ETB"},
+        },
+    )
+    assert p.status_code == 201
+    assert count_events() == 1
+
+    # 2. Sale with item "pair" -> 400 needs_clarification mentioning Shoes, nothing saved
+    bad_sale = post_event(
+        client,
+        {
+            "business_id": biz,
+            "language": "en",
+            "event_type": "sale",
+            "data": {"item": "pair", "quantity": 5, "amount": 30000, "currency": "ETB"},
+        },
+    )
+    assert bad_sale.status_code == 400
+    bad_body = bad_sale.json()
+    assert bad_body["status"] == "needs_clarification"
+    assert "item" in bad_body["missing_fields"]
+    assert "Shoes" in bad_body["message"]
+    assert count_events() == 1
+
+    # 3. Sale with item "Shoes" and unit "pair" -> 201
+    good_sale = post_event(
+        client,
+        {
+            "business_id": biz,
+            "language": "en",
+            "event_type": "sale",
+            "data": {"item": "Shoes", "quantity": 5, "amount": 30000, "currency": "ETB", "unit": "pair"},
+        },
+    )
+    assert good_sale.status_code == 201
+    assert good_sale.json()["event"]["data"]["unit"] == "pair"
+    assert count_events() == 2
+
+    # 4. Query "How many shoes I have left?" -> 29
+    qty_resp = post_query(client, biz, "How many shoes I have left?")
+    assert qty_resp.status_code == 200
+    qty_body = qty_resp.json()
+    assert qty_body["query_type"] == "inventory_quantity"
+    assert qty_body["result"]["quantity"] == 29
+
+    # 5. Query "What is my inventory cost?" -> inventory_value, total 130500 ETB
+    val_resp = post_query(client, biz, "What is my inventory cost?")
+    assert val_resp.status_code == 200
+    val_body = val_resp.json()
+    assert val_body["query_type"] == "inventory_value"
+    assert val_body["result"]["total"] == 130500
+    assert val_body["result"]["currency"] == "ETB"
+    assert val_body["result"]["items"] == [
+        {
+            "item": "Shoes",
+            "quantity": 29,
+            "unit_cost": 4500,
+            "total_cost": 130500,
+            "currency": "ETB",
+            "cost_known": True,
+        }
+    ]
+    assert val_body["result"]["unknown_cost_items"] == []
+    assert "130,500 ETB" in val_body["message"]
+    assert "29 Shoes" in val_body["message"]
+
+
+def test_inventory_value_variants_weighted_avg_item_filter_and_unknown_cost(client):
+    biz = "inv_val_shop"
+    # Weighted avg for Shoes: (10 @ 40000 + 10 @ 50000) / 20 = 4500/unit; sell 5 -> 15 * 4500 = 67500
+    assert post_event(
+        client,
+        {
+            "business_id": biz,
+            "language": "en",
+            "event_type": "purchase",
+            "data": {"item": "Shoes", "quantity": 10, "amount": 40000, "currency": "ETB"},
+        },
+    ).status_code == 201
+    assert post_event(
+        client,
+        {
+            "business_id": biz,
+            "language": "en",
+            "event_type": "purchase",
+            "data": {"item": "Shoes", "quantity": 10, "amount": 50000, "currency": "ETB"},
+        },
+    ).status_code == 201
+    assert post_event(
+        client,
+        {
+            "business_id": biz,
+            "language": "en",
+            "event_type": "sale",
+            "data": {"item": "shoes", "quantity": 5, "amount": 30000, "currency": "ETB"},
+        },
+    ).status_code == 201
+    # Hats added only via adjustment -> unknown cost, excluded from total
+    assert post_event(
+        client,
+        {
+            "business_id": biz,
+            "language": "en",
+            "event_type": "inventory_adjustment",
+            "data": {"item": "Hats", "quantity": 4, "reason": "opening count"},
+        },
+    ).status_code == 201
+
+    for question in (
+        "How much is my stock worth?",
+        "inventory value",
+        "what's the value of my stock",
+    ):
+        resp = post_query(client, biz, question)
+        assert resp.status_code == 200, question
+        body = resp.json()
+        assert body["query_type"] == "inventory_value"
+        assert body["result"]["total"] == 67500
+        assert body["result"]["currency"] == "ETB"
+        assert len(body["result"]["unknown_cost_items"]) == 1
+        assert body["result"]["unknown_cost_items"][0]["item"] == "Hats"
+        assert body["result"]["unknown_cost_items"][0]["quantity"] == 4
+
+    # Item-filtered inventory value
+    filtered = post_query(client, biz, "what is my shoes stock worth")
+    assert filtered.status_code == 200
+    fbody = filtered.json()
+    assert fbody["query_type"] == "inventory_value"
+    assert fbody["result"]["total"] == 67500
+    assert len(fbody["result"]["items"]) == 1
+    assert fbody["result"]["items"][0]["item"] == "Shoes"
+    assert fbody["result"]["unknown_cost_items"] == []
+
+    # Ensure purchase cost and expense questions remain unaffected
+    purch_q = post_query(client, biz, "What's the cost of my purchases?")
+    assert purch_q.status_code == 200
+    assert purch_q.json()["query_type"] == "purchases_total"
+    assert purch_q.json()["result"]["amount"] == 90000
+
+    exp_q = post_query(client, biz, "How much did I spend?")
+    assert exp_q.status_code == 200
+    assert exp_q.json()["query_type"] == "expenses_total"
+
