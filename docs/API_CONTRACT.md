@@ -74,11 +74,13 @@ The exact production domain is deployment-dependent.
 
 # 4. Core API Operations
 
-The MVP needs three core operations:
+The MVP supports these core operations:
 
-1. Record a business event
-2. Query business information
-3. Health check
+1. Record a business event (`POST /api/v1/events`)
+2. List, inspect, edit, and soft-delete recorded events (`GET /api/v1/events`, `GET /api/v1/events/{event_id}`, `PATCH /api/v1/events/{event_id}`, `DELETE /api/v1/events/{event_id}`)
+3. Query business information (`POST /api/v1/query`)
+4. Dashboard summary (`GET /api/v1/dashboard`)
+5. Health check (`GET /api/v1/health`)
 
 The API should support natural-language interaction while keeping the resulting business operations structured and deterministic.
 
@@ -321,6 +323,139 @@ Example:
 ```
 
 The frontend/Voxide service can then ask the user for the missing information.
+
+---
+
+# 8a. Manage Recorded Events (List, Get, Edit, Soft Delete)
+
+All event-management endpoints require Bearer authentication (`Authorization: Bearer <token>`). The business identity (`business_id = biz_<sub>`) is always derived from the verified JWT; any `business_id` query or body parameter sent by the client is ignored. Another business's event ID always returns `404 NOT_FOUND`.
+
+## `EventRecord` Shape
+
+```json
+{
+  "id": "event_123",
+  "event_type": "sale",
+  "language": "en",
+  "data": {
+    "item": "Shoes",
+    "quantity": 5,
+    "amount": 30000,
+    "currency": "ETB",
+    "customer": null,
+    "date": "2026-09-17"
+  },
+  "created_at": "2026-09-17T10:00:00+00:00",
+  "updated_at": null
+}
+```
+
+## List Events
+
+`GET /api/v1/events?types=sale,purchase&start=YYYY-MM-DD&end=YYYY-MM-DD&limit=20&offset=0`
+
+Query parameters:
+
+* `types` (optional): comma-separated subset of `sale`, `purchase`, `expense`, `customer_debt`, `inventory_adjustment` (unknown type returns `400 VALIDATION_ERROR`).
+* `start`, `end` (optional): inclusive ISO business dates (`YYYY-MM-DD`) matched against `data.date` (invalid date or `start > end` returns `400 VALIDATION_ERROR`).
+* `limit` (optional): default `20`, min `1`, max `100` (out of range returns `400 VALIDATION_ERROR`).
+* `offset` (optional): default `0`, min `0`.
+
+Soft-deleted events are excluded. Results are ordered by `data.date` descending, then `created_at` descending, then `id` ascending.
+
+Response (`200 OK`):
+
+```json
+{
+  "success": true,
+  "items": [ /* EventRecord[] */ ],
+  "total": 1,
+  "limit": 20,
+  "offset": 0
+}
+```
+
+## Get Event
+
+`GET /api/v1/events/{event_id}`
+
+Response (`200 OK`):
+
+```json
+{
+  "success": true,
+  "event": { /* EventRecord */ }
+}
+```
+
+Returns `404 NOT_FOUND` if the event does not exist, belongs to another business, or is soft-deleted.
+
+## Edit Event
+
+`PATCH /api/v1/events/{event_id}`
+
+Replaces the event's `data` payload in full (`event_type` cannot be changed). The new `data` is validated using the same per-type handler as `POST /api/v1/events` (required fields, Decimal money/bounds checks, currency/date normalization, unit-word guard computed excluding the event being edited). Updates `updated_at`.
+
+Request:
+
+```json
+{
+  "data": {
+    "item": "Shoes",
+    "quantity": 5,
+    "amount": 30000,
+    "currency": "ETB",
+    "date": "2026-09-17"
+  }
+}
+```
+
+Response (`200 OK`):
+
+```json
+{
+  "success": true,
+  "event": { /* updated EventRecord with updated_at set */ },
+  "message": "Sale updated: 5 Shoes for 30000 ETB."
+}
+```
+
+Returns `404 NOT_FOUND` if nonexistent, owned by another business, or soft-deleted; `400` (`VALIDATION_ERROR` or `NEEDS_CLARIFICATION`) on invalid data; `500 PERSISTENCE_ERROR` if the transaction commit fails.
+
+## Soft-Delete Event
+
+`DELETE /api/v1/events/{event_id}`
+
+Marks the event soft-deleted (`deleted_at` set). Soft-deleted events are excluded from `GET /api/v1/events`, `GET /api/v1/events/{event_id}`, `PATCH /api/v1/events/{event_id}`, `GET /api/v1/dashboard`, `POST /api/v1/query`, and unit-word stock checks.
+
+Response (`200 OK`):
+
+```json
+{
+  "success": true,
+  "event_id": "event_123",
+  "deleted_at": "2026-09-17T10:05:00+00:00",
+  "message": "Record deleted."
+}
+```
+
+Deleting an already-deleted event belonging to the same business is idempotent and returns `200 OK` with the original `deleted_at`. Nonexistent IDs and other businesses' events return `404 NOT_FOUND`.
+
+## Idempotency-Key Interplay with Soft Deletes
+
+If a `POST /api/v1/events` request replays an `Idempotency-Key` whose previously created event was later soft-deleted, the backend does **not** resurrect the deleted event and returns `409 Conflict` with error code `IDEMPOTENCY_CONFLICT` (`"Idempotency-Key refers to a deleted event."`).
+
+## 404 Error Body
+
+```json
+{
+  "success": false,
+  "error": {
+    "code": "NOT_FOUND",
+    "message": "Record not found."
+  }
+}
+```
 
 ---
 
