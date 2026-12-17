@@ -338,7 +338,7 @@ Because balances are derived from active events, editing or soft-deleting any co
 
 Current stock for an item is computed over active events using the same item-name normalization as the dashboard inventory (`purchases + inventory_adjustments - sales`). An item is **tracked** if it has at least one active `purchase` or `inventory_adjustment` event; untracked items are never blocked.
 
-When `POST /api/v1/events` creates a `sale`, or `PATCH /api/v1/events/{event_id}` updates a `sale` (excluding the event being edited from available stock), and `quantity > available` for a tracked item (unless `allow_oversell=true` is passed as a query parameter), the backend rejects the request with `409 Conflict` and saves nothing:
+When `POST /api/v1/events` creates a `sale`, or `PATCH /api/v1/events/{event_id}` updates a `sale` in a way that can reduce stock further (quantity increases or normalized item name changes, excluding the event being edited from available stock), and `quantity > available` for a tracked item (unless `allow_oversell=true` is passed as a query parameter), the backend rejects the request with `409 Conflict` and saves nothing. Editing only non-stock fields (such as price, amount, `paid_amount`, customer, date, or note) or reducing quantity on a `sale` never triggers `409`, even when stock is already negative:
 
 ```json
 {
@@ -355,6 +355,8 @@ When `POST /api/v1/events` creates a `sale`, or `PATCH /api/v1/events/{event_id}
   }
 }
 ```
+
+When `available <= 0`, `error.message` is `"No <item> left in stock, but this sale is for <requested>."` while `error.details.available` preserves the true computed number (which may be `0` or negative).
 
 Purchases, expenses, customer debts, and debt payments are unaffected. An idempotent replay (`Idempotency-Key`) of an already-saved sale returns the saved event (`201`) without triggering a `409`.
 
@@ -505,7 +507,7 @@ Response (`200 OK`):
 }
 ```
 
-Returns `404 NOT_FOUND` if nonexistent, owned by another business, or soft-deleted; `400` (`VALIDATION_ERROR` or `NEEDS_CLARIFICATION`) on invalid data; `409 INSUFFICIENT_STOCK` if updating a `sale` exceeds available stock of a tracked item without `allow_oversell=true`; `500 PERSISTENCE_ERROR` if the transaction commit fails.
+Returns `404 NOT_FOUND` if nonexistent, owned by another business, or soft-deleted; `400` (`VALIDATION_ERROR` or `NEEDS_CLARIFICATION`) on invalid data; `409 INSUFFICIENT_STOCK` if updating a `sale` increases quantity or changes the normalized item name such that it exceeds available stock of a tracked item without `allow_oversell=true`; `500 PERSISTENCE_ERROR` if the transaction commit fails.
 
 ## Soft-Delete Event
 

@@ -122,6 +122,27 @@ def load_inventory_state(
     return compute_inventory_state(events, exclude_event_id=exclude_event_id)
 
 
+def sale_edit_can_reduce_stock(
+    existing_data: dict[str, Any] | None,
+    updated_data: dict[str, Any],
+) -> bool:
+    """Return True iff editing a sale can reduce stock further (qty increase or item change)."""
+    raw_new_item = updated_data.get("item")
+    if not isinstance(raw_new_item, str) or not raw_new_item.strip():
+        return False
+
+    raw_old_item = existing_data.get("item") if isinstance(existing_data, dict) else None
+    if not isinstance(raw_old_item, str) or not raw_old_item.strip():
+        return True
+
+    if normalize_item_name(raw_old_item) != normalize_item_name(raw_new_item):
+        return True
+
+    old_qty = decimal_from_value(existing_data.get("quantity"))
+    new_qty = decimal_from_value(updated_data.get("quantity"))
+    return new_qty > old_qty
+
+
 def enforce_sale_stock_guard(
     db: Session,
     business_id: str,
@@ -152,8 +173,14 @@ def enforce_sale_stock_guard(
             "requested": quantity_to_json(requested),
             "unit": entry["unit"],
         }
-        message = (
-            f"Only {format_number(available)} {stock_item} in stock, "
-            f"but this sale is for {format_number(requested)}."
-        )
+        if available <= 0:
+            message = (
+                f"No {stock_item} left in stock, "
+                f"but this sale is for {format_number(requested)}."
+            )
+        else:
+            message = (
+                f"Only {format_number(available)} {stock_item} in stock, "
+                f"but this sale is for {format_number(requested)}."
+            )
         raise InsufficientStockError(message=message, details=details)

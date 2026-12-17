@@ -967,6 +967,391 @@ def test_stock_guard_patch_excludes_self_and_supports_allow_oversell(client, ses
     assert "allow_oversell" not in load_event(session_factory, s2_id).data
 
 
+def test_stock_guard_patch_non_stock_edits_and_qty_decrease_allowed_when_oversold(
+    client, session_factory
+):
+    sub = "patch_oversold_nonstock_shop"
+    today = business_today().isoformat()
+
+    assert (
+        post_event(
+            client,
+            {
+                "business_id": "ignored",
+                "language": "en",
+                "event_type": "purchase",
+                "data": {"item": "Shirts", "quantity": 5, "amount": 2500, "unit": "pcs", "date": today},
+            },
+            sub=sub,
+        ).status_code
+        == 201
+    )
+
+    # First oversold sale: 7 Shirts -> stock becomes -2
+    s1 = post_event(
+        client,
+        {
+            "business_id": "ignored",
+            "language": "en",
+            "event_type": "sale",
+            "data": {
+                "item": "Shirts",
+                "quantity": 7,
+                "price": 500,
+                "amount": 3500,
+                "paid_amount": 2000,
+                "customer": "Abebe",
+                "note": "initial",
+                "currency": "ETB",
+                "date": today,
+            },
+        },
+        sub=sub,
+        params={"allow_oversell": "true"},
+    )
+    assert s1.status_code == 201
+    s1_id = s1.json()["event"]["id"]
+
+    # Second oversold sale: 2 Shirts -> stock becomes -4
+    s2 = post_event(
+        client,
+        {
+            "business_id": "ignored",
+            "language": "en",
+            "event_type": "sale",
+            "data": {
+                "item": "Shirts",
+                "quantity": 2,
+                "price": 500,
+                "amount": 1000,
+                "paid_amount": 500,
+                "customer": "Hana",
+                "currency": "ETB",
+                "date": today,
+            },
+        },
+        sub=sub,
+        params={"allow_oversell": "true"},
+    )
+    assert s2.status_code == 201
+    s2_id = s2.json()["event"]["id"]
+
+    # Editing price, amount, paid_amount, customer, date, and note on an oversold sale succeeds without allow_oversell
+    edit_meta = patch_event(
+        client,
+        s2_id,
+        {
+            "item": "Shirts",
+            "quantity": 2,
+            "price": 600,
+            "amount": 1200,
+            "paid_amount": 900,
+            "customer": "Mekdes",
+            "note": "corrected price and payment",
+            "currency": "ETB",
+            "date": "2026-09-10",
+        },
+        sub=sub,
+    )
+    assert edit_meta.status_code == 200
+    saved_s2 = load_event(session_factory, s2_id)
+    assert saved_s2 is not None
+    assert saved_s2.data["price"] == 600
+    assert saved_s2.data["amount"] == 1200
+    assert saved_s2.data["paid_amount"] == 900
+    assert saved_s2.data["customer"] == "Mekdes"
+    assert saved_s2.data["note"] == "corrected price and payment"
+    assert saved_s2.data["date"] == "2026-09-10"
+
+    # Normalized-equivalent item name ("shirt" == "Shirts") with same quantity also succeeds
+    edit_norm_same = patch_event(
+        client,
+        s2_id,
+        {
+            "item": "shirt",
+            "quantity": 2,
+            "price": 600,
+            "amount": 1200,
+            "paid_amount": 1200,
+            "customer": "Mekdes",
+            "currency": "ETB",
+            "date": "2026-09-10",
+        },
+        sub=sub,
+    )
+    assert edit_norm_same.status_code == 200
+
+    # Decreasing quantity on an oversold sale succeeds even though stock remains negative (-3)
+    qty_down = patch_event(
+        client,
+        s1_id,
+        {
+            "item": "Shirts",
+            "quantity": 6,
+            "price": 500,
+            "amount": 3000,
+            "paid_amount": 2000,
+            "customer": "Abebe",
+            "currency": "ETB",
+            "date": today,
+        },
+        sub=sub,
+    )
+    assert qty_down.status_code == 200
+    assert load_event(session_factory, s1_id).data["quantity"] == 6
+
+    # Increasing quantity on s2 (2 -> 3) triggers stock guard; available excluding s2 = 5 - 6 = -1
+    qty_up = patch_event(
+        client,
+        s2_id,
+        {
+            "item": "Shirts",
+            "quantity": 3,
+            "price": 600,
+            "amount": 1800,
+            "paid_amount": 1800,
+            "customer": "Mekdes",
+            "currency": "ETB",
+            "date": "2026-09-10",
+        },
+        sub=sub,
+    )
+    assert qty_up.status_code == 409
+    assert qty_up.json() == {
+        "success": False,
+        "error": {
+            "code": "INSUFFICIENT_STOCK",
+            "message": "No Shirts left in stock, but this sale is for 3.",
+            "details": {
+                "item": "Shirts",
+                "available": -1,
+                "requested": 3,
+                "unit": "pcs",
+            },
+        },
+    }
+    assert load_event(session_factory, s2_id).data["quantity"] == 2
+
+    # Same quantity increase with allow_oversell=true succeeds
+    qty_up_override = patch_event(
+        client,
+        s2_id,
+        {
+            "item": "Shirts",
+            "quantity": 3,
+            "price": 600,
+            "amount": 1800,
+            "paid_amount": 1800,
+            "customer": "Mekdes",
+            "currency": "ETB",
+            "date": "2026-09-10",
+        },
+        sub=sub,
+        params={"allow_oversell": "true"},
+    )
+    assert qty_up_override.status_code == 200
+    assert load_event(session_factory, s2_id).data["quantity"] == 3
+    assert "allow_oversell" not in load_event(session_factory, s2_id).data
+
+
+def test_stock_guard_patch_item_change_checks_target_item_stock(client, session_factory):
+    sub = "patch_item_change_shop"
+    today = business_today().isoformat()
+
+    assert (
+        post_event(
+            client,
+            {
+                "business_id": "ignored",
+                "language": "en",
+                "event_type": "purchase",
+                "data": {"item": "Shirts", "quantity": 5, "amount": 2500, "date": today},
+            },
+            sub=sub,
+        ).status_code
+        == 201
+    )
+    assert (
+        post_event(
+            client,
+            {
+                "business_id": "ignored",
+                "language": "en",
+                "event_type": "purchase",
+                "data": {"item": "Shoes", "quantity": 2, "amount": 8000, "unit": "pairs", "date": today},
+            },
+            sub=sub,
+        ).status_code
+        == 201
+    )
+
+    sale = post_event(
+        client,
+        {
+            "business_id": "ignored",
+            "language": "en",
+            "event_type": "sale",
+            "data": {"item": "Shirts", "quantity": 4, "amount": 2400, "date": today},
+        },
+        sub=sub,
+    )
+    assert sale.status_code == 201
+    sale_id = sale.json()["event"]["id"]
+
+    # Changing item to a tracked item with too little stock returns 409 even when quantity decreases (4 -> 3)
+    item_change_blocked = patch_event(
+        client,
+        sale_id,
+        {"item": "Shoes", "quantity": 3, "amount": 15000, "date": today},
+        sub=sub,
+    )
+    assert item_change_blocked.status_code == 409
+    assert item_change_blocked.json() == {
+        "success": False,
+        "error": {
+            "code": "INSUFFICIENT_STOCK",
+            "message": "Only 2 Shoes in stock, but this sale is for 3.",
+            "details": {
+                "item": "Shoes",
+                "available": 2,
+                "requested": 3,
+                "unit": "pairs",
+            },
+        },
+    }
+    stored_after_reject = load_event(session_factory, sale_id)
+    assert stored_after_reject is not None
+    assert stored_after_reject.data["item"] == "Shirts"
+    assert stored_after_reject.data["quantity"] == 4
+
+    # Changing item to tracked Shoes with allow_oversell=true succeeds
+    item_change_override = patch_event(
+        client,
+        sale_id,
+        {"item": "Shoes", "quantity": 3, "amount": 15000, "date": today},
+        sub=sub,
+        params={"allow_oversell": "true"},
+    )
+    assert item_change_override.status_code == 200
+    stored_after_override = load_event(session_factory, sale_id)
+    assert stored_after_override is not None
+    assert stored_after_override.data["item"] == "Shoes"
+    assert stored_after_override.data["quantity"] == 3
+    assert "allow_oversell" not in stored_after_override.data
+
+    # Changing item to an untracked item succeeds without allow_oversell
+    item_change_untracked = patch_event(
+        client,
+        sale_id,
+        {"item": "Hats", "quantity": 10, "amount": 5000, "date": today},
+        sub=sub,
+    )
+    assert item_change_untracked.status_code == 200
+    assert load_event(session_factory, sale_id).data["item"] == "Hats"
+
+
+def test_stock_guard_zero_and_negative_available_message_preserves_details(client):
+    sub = "zero_neg_stock_msg_shop"
+    today = business_today().isoformat()
+
+    assert (
+        post_event(
+            client,
+            {
+                "business_id": "ignored",
+                "language": "en",
+                "event_type": "purchase",
+                "data": {"item": "Shirts", "quantity": 3, "amount": 1500, "unit": "pcs", "date": today},
+            },
+            sub=sub,
+        ).status_code
+        == 201
+    )
+
+    # Sell all 3 -> available = 0
+    assert (
+        post_event(
+            client,
+            {
+                "business_id": "ignored",
+                "language": "en",
+                "event_type": "sale",
+                "data": {"item": "Shirts", "quantity": 3, "amount": 1800, "date": today},
+            },
+            sub=sub,
+        ).status_code
+        == 201
+    )
+
+    # available == 0 -> human message says "No Shirts left in stock, ..." and details.available == 0
+    at_zero = post_event(
+        client,
+        {
+            "business_id": "ignored",
+            "language": "en",
+            "event_type": "sale",
+            "data": {"item": "Shirts", "quantity": 1, "amount": 600, "date": today},
+        },
+        sub=sub,
+    )
+    assert at_zero.status_code == 409
+    assert at_zero.json() == {
+        "success": False,
+        "error": {
+            "code": "INSUFFICIENT_STOCK",
+            "message": "No Shirts left in stock, but this sale is for 1.",
+            "details": {
+                "item": "Shirts",
+                "available": 0,
+                "requested": 1,
+                "unit": "pcs",
+            },
+        },
+    }
+
+    # Oversell 3 more -> available = -3
+    assert (
+        post_event(
+            client,
+            {
+                "business_id": "ignored",
+                "language": "en",
+                "event_type": "sale",
+                "data": {"item": "Shirts", "quantity": 3, "amount": 1800, "date": today},
+            },
+            sub=sub,
+            params={"allow_oversell": "true"},
+        ).status_code
+        == 201
+    )
+
+    # available == -3 -> human message never says "Only -3 Shirts", details.available stays -3
+    at_neg = post_event(
+        client,
+        {
+            "business_id": "ignored",
+            "language": "en",
+            "event_type": "sale",
+            "data": {"item": "Shirts", "quantity": 2, "amount": 1200, "date": today},
+        },
+        sub=sub,
+    )
+    assert at_neg.status_code == 409
+    assert at_neg.json() == {
+        "success": False,
+        "error": {
+            "code": "INSUFFICIENT_STOCK",
+            "message": "No Shirts left in stock, but this sale is for 2.",
+            "details": {
+                "item": "Shirts",
+                "available": -3,
+                "requested": 2,
+                "unit": "pcs",
+            },
+        },
+    }
+
+
 def test_stock_guard_idempotent_replay_returns_saved_event_without_409(client, session_factory):
     sub = "idem_stock_shop"
     today = business_today().isoformat()
