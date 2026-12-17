@@ -6,7 +6,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from app.business_time import BUSINESS_ZONE, business_today
+from app.business_time import BUSINESS_ZONE, business_today, to_business_date
 from app.models import Event, active_events_query
 from app.schemas import (
     CustomerDebtBreakdown,
@@ -48,18 +48,14 @@ def _pick_primary_currency(currency_counts: dict[str, int]) -> str:
 
 
 def _is_event_today(event: Event, today_date: date) -> bool:
-    """Determine whether an event occurred on today_date using server calendar."""
+    """Determine whether an event occurred on today_date using the business calendar."""
     today_iso = today_date.isoformat()
-    if isinstance(event.data, dict) and event.data.get("date"):
-        try:
-            return str(event.data["date"]).strip() == today_iso
-        except Exception:
-            pass
-    if event.created_at:
-        try:
-            return event.created_at.astimezone(BUSINESS_ZONE).date() == today_date
-        except Exception:
-            return event.created_at.date() == today_date
+    if isinstance(event.data, dict):
+        raw_date = event.data.get("date")
+        if isinstance(raw_date, str) and raw_date.strip():
+            return raw_date.strip() == today_iso
+    if event.created_at is not None:
+        return to_business_date(event.created_at) == today_date
     return False
 
 
@@ -77,6 +73,14 @@ def _event_description(event: Event) -> str:
         if cust:
             return f"Sale: {qty} {item} to {cust}".strip()
         return f"Sale: {qty} {item}".strip()
+
+    if event_type == "sale_return":
+        qty = data.get("quantity", "")
+        item = data.get("item", "item")
+        cust = data.get("customer")
+        if cust:
+            return f"Return: {qty} {item} from {cust}".strip()
+        return f"Return: {qty} {item}".strip()
 
     if event_type == "expense":
         return str(data.get("description") or "Expense")
@@ -135,20 +139,31 @@ def compute_dashboard_metrics(
     today = business_today()
     default_threshold = decimal_from_value(low_stock_threshold, Decimal(str(DEFAULT_LOW_STOCK_THRESHOLD)))
 
-    # 1. Today's Sales (grouped by currency)
+    # 1. Today's Sales (net of today's sale returns, grouped by currency)
     sales_today_events = [
         e for e in events
         if e.event_type == "sale" and _is_event_today(e, today)
     ]
+    sale_returns_today_events = [
+        e for e in events
+        if e.event_type == "sale_return" and _is_event_today(e, today)
+    ]
     sales_by_currency: dict[str, Decimal] = {}
     sales_counts: dict[str, int] = {}
+    sales_currency_activity: dict[str, int] = {}
     for e in sales_today_events:
         curr = _event_currency(e)
         amt = decimal_from_value(e.data.get("amount")) if isinstance(e.data, dict) else Decimal("0")
         sales_by_currency[curr] = sales_by_currency.get(curr, Decimal("0")) + amt
         sales_counts[curr] = sales_counts.get(curr, 0) + 1
+        sales_currency_activity[curr] = sales_currency_activity.get(curr, 0) + 1
+    for e in sale_returns_today_events:
+        curr = _event_currency(e)
+        amt = decimal_from_value(e.data.get("amount")) if isinstance(e.data, dict) else Decimal("0")
+        sales_by_currency[curr] = sales_by_currency.get(curr, Decimal("0")) - amt
+        sales_currency_activity[curr] = sales_currency_activity.get(curr, 0) + 1
 
-    sales_currency = _pick_primary_currency(sales_counts)
+    sales_currency = _pick_primary_currency(sales_currency_activity)
     sales_amount = sales_by_currency.get(sales_currency, Decimal("0"))
     sales_today = SalesTodayMetric(
         amount=money_to_json(sales_amount),
@@ -265,11 +280,13 @@ def compute_dashboard_metrics(
                 else None
             ),
             currency=(
-                str(e.data.get("currency"))
-                if isinstance(e.data, dict) and e.data.get("currency")
+                _event_currency(e)
+                if isinstance(e.data, dict) and e.data.get("amount") is not None
                 else (
-                    DEFAULT_CURRENCY
-                    if isinstance(e.data, dict) and e.data.get("amount") is not None
+                    str(e.data["currency"]).strip().upper()
+                    if isinstance(e.data, dict)
+                    and isinstance(e.data.get("currency"), str)
+                    and e.data["currency"].strip()
                     else None
                 )
             ),

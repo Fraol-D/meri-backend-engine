@@ -4,6 +4,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_serializer
 
 SUPPORTED_EVENT_TYPES = (
     "sale",
+    "sale_return",
     "expense",
     "purchase",
     "inventory_adjustment",
@@ -14,6 +15,7 @@ SUPPORTED_EVENT_TYPES = (
 Language = str
 EventType = Literal[
     "sale",
+    "sale_return",
     "expense",
     "purchase",
     "inventory_adjustment",

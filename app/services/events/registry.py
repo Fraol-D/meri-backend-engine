@@ -15,6 +15,7 @@ from app.services.events.expense import ExpenseHandler
 from app.services.events.inventory_adjustment import InventoryAdjustmentHandler
 from app.services.events.purchase import PurchaseHandler
 from app.services.events.sale import SaleHandler
+from app.services.events.sale_return import SaleReturnHandler
 from app.services.inventory import enforce_sale_stock_guard
 from app.services.normalization import is_blank
 from app.services.units import get_stocked_item_names, is_unit_word
@@ -25,6 +26,7 @@ _HANDLERS: dict[str, EventHandler] = {
     handler.event_type: handler
     for handler in (
         SaleHandler(),
+        SaleReturnHandler(),
         ExpenseHandler(),
         PurchaseHandler(),
         InventoryAdjustmentHandler(),

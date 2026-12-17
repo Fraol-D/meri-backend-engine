@@ -20,3 +20,10 @@ def business_now() -> datetime:
 
 def business_today() -> date:
     return business_now().date()
+
+
+def to_business_date(value: datetime) -> date:
+    """Convert a datetime (treating naive values as UTC) to its Africa/Addis_Ababa date."""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(BUSINESS_ZONE).date()

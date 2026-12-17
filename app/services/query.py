@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 from sqlalchemy.orm import Session
 
-from app.business_time import business_today
+from app.business_time import business_today, to_business_date
 from app.errors import NeedsClarification
 from app.models import Event, active_events_query
 from app.services.balances import compute_customer_debt_balances
@@ -75,6 +75,13 @@ RESERVED_ITEM_WORDS = {
     "sale",
     "sell",
     "sold",
+    "revenue",
+    "profit",
+    "profits",
+    "return",
+    "returns",
+    "refund",
+    "refunds",
     "expense",
     "expenses",
     "purchase",
@@ -298,6 +305,7 @@ def parse_query(
     customer = _detect_customer(original)
 
     sales = bool(re.search(r"\b(sold|sell|selling|sales|revenue)\b", text))
+    profit = bool(re.search(r"\b(profit|profits|net\s+income)\b", text))
     purchase = bool(re.search(r"\b(bought|buy|buying|purchase|purchases|purchased)\b", text))
     expense_core = bool(re.search(r"\b(spent|spend|spending|expense|expenses)\b", text))
     cost_word = bool(re.search(r"\bcosts?\b", text))
@@ -358,6 +366,8 @@ def parse_query(
         signals.append("inventory_quantity")
     if sales:
         signals.append("sales_total")
+    if profit:
+        signals.append("profit")
     if expense:
         signals.append("expenses_total")
     if purchase:
@@ -387,14 +397,19 @@ def parse_query(
         return QueryIntent(query_type=query_type, customer=customer)
     if query_type in {"sales_total", "purchases_total"}:
         return QueryIntent(query_type=query_type, period_kind=period, item=item)
-    if query_type in {"expenses_total", "expenses_top"}:
+    if query_type in {"expenses_total", "expenses_top", "profit"}:
         return QueryIntent(query_type=query_type, period_kind=period)
     return QueryIntent(query_type=query_type, period_kind=period, item=item)
 
 
 def _event_date(event: Event) -> str | None:
-    value = event.data.get("date") if isinstance(event.data, dict) else None
-    return value if isinstance(value, str) else None
+    if isinstance(event.data, dict):
+        value = event.data.get("date")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    if event.created_at is not None:
+        return to_business_date(event.created_at).isoformat()
+    return None
 
 
 def _in_period(event: Event, start: date | None, end: date | None) -> bool:
@@ -522,7 +537,7 @@ def _compute_inventory_value(events: list[Event], item_filter: str | None = None
     tracked: dict[str, dict[str, Any]] = {}
 
     for event in events:
-        if event.event_type not in {"purchase", "sale", "inventory_adjustment"}:
+        if event.event_type not in {"purchase", "sale", "sale_return", "inventory_adjustment"}:
             continue
         if not isinstance(event.data, dict):
             continue
@@ -558,6 +573,8 @@ def _compute_inventory_value(events: list[Event], item_filter: str | None = None
                 entry["purchase_qty"][curr] = entry["purchase_qty"].get(curr, Decimal("0")) + qty
         elif event.event_type == "sale":
             entry["on_hand"] -= qty
+        elif event.event_type == "sale_return":
+            entry["on_hand"] += qty
         elif event.event_type == "inventory_adjustment":
             entry["on_hand"] += qty
 
@@ -668,22 +685,66 @@ def answer_query(
     period = _period_result(start, end)
 
     if intent.query_type == "sales_total":
-        total, matched = _sum_amounts(events, "sale", start, end, intent.item)
-        currency = _pick_currency(matched)
-        quantity = sum((_as_amount(event.data.get("quantity")) for event in matched), Decimal("0"))
+        gross_total, matched_sales = _sum_amounts(events, "sale", start, end, intent.item)
+        returns_total, matched_returns = _sum_amounts(events, "sale_return", start, end, intent.item)
+        currency = _pick_currency([*matched_sales, *matched_returns])
+        net_total = gross_total - returns_total
+        sold_quantity = sum(
+            (_as_amount(event.data.get("quantity")) for event in matched_sales),
+            Decimal("0"),
+        )
+        returned_quantity = sum(
+            (_as_amount(event.data.get("quantity")) for event in matched_returns),
+            Decimal("0"),
+        )
+        net_quantity = sold_quantity - returned_quantity
         result: dict[str, Any] = {
-            "amount": money_to_json(total),
+            "amount": money_to_json(net_total),
             "currency": currency,
-            "count": len(matched),
+            "count": len(matched_sales),
         }
+        if matched_returns:
+            result["gross_amount"] = money_to_json(gross_total)
+            result["returns_amount"] = money_to_json(returns_total)
+            result["returns_count"] = len(matched_returns)
         if period:
             result["period"] = period
         if intent.item:
             result["item"] = intent.item
-            result["quantity"] = quantity_to_json(quantity)
+            result["quantity"] = quantity_to_json(net_quantity)
         item_bit = f" of {intent.item}" if intent.item else ""
-        message = f"You sold {format_money(total, currency)}{item_bit}{_period_phrase(intent.period_kind)}."
+        if matched_returns:
+            message = (
+                f"You sold {format_money(net_total, currency)}{item_bit}{_period_phrase(intent.period_kind)} "
+                f"(after {format_money(returns_total, currency)} in returns)."
+            )
+        else:
+            message = f"You sold {format_money(net_total, currency)}{item_bit}{_period_phrase(intent.period_kind)}."
         return {"query_type": "sales_total", "result": result, "message": message}
+
+    if intent.query_type == "profit":
+        gross_sales, matched_sales = _sum_amounts(events, "sale", start, end)
+        returns_total, matched_returns = _sum_amounts(events, "sale_return", start, end)
+        expenses_total, matched_expenses = _sum_amounts(events, "expense", start, end)
+        currency = _pick_currency([*matched_sales, *matched_returns, *matched_expenses])
+        net_sales = gross_sales - returns_total
+        net_profit = net_sales - expenses_total
+        result = {
+            "amount": money_to_json(net_profit),
+            "sales": money_to_json(net_sales),
+            "gross_sales": money_to_json(gross_sales),
+            "returns": money_to_json(returns_total),
+            "expenses": money_to_json(expenses_total),
+            "currency": currency,
+        }
+        if period:
+            result["period"] = period
+        message = (
+            f"Your profit{_period_phrase(intent.period_kind)} is "
+            f"{format_money(net_profit, currency)} "
+            f"(net sales {format_money(net_sales, currency)} minus expenses {format_money(expenses_total, currency)})."
+        )
+        return {"query_type": "profit", "result": result, "message": message}
 
     if intent.query_type == "expenses_total":
         total, matched = _sum_amounts(events, "expense", start, end)
@@ -725,8 +786,8 @@ def answer_query(
             {
                 "description": event.data.get("description"),
                 "amount": money_to_json(_as_amount(event.data.get("amount"))),
-                "currency": event.data.get("currency") or DEFAULT_CURRENCY,
-                "date": event.data.get("date"),
+                "currency": _event_currency(event),
+                "date": _event_date(event),
             }
             for event in ranked[:5]
         ]

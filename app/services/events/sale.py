@@ -5,7 +5,6 @@ from app.errors import NeedsClarification
 from app.services.balances import sale_unpaid_amount
 from app.services.events.base import reject_if, require_fields
 from app.services.normalization import (
-    as_number,
     as_non_empty_string,
     format_number,
     normalize_currency,
@@ -40,11 +39,12 @@ class SaleHandler:
             },
         )
         item = as_non_empty_string(data.get("item"), "item")
-        quantity = as_number(data.get("quantity"), "quantity")
+        quantity_dec = to_decimal(data.get("quantity"), "quantity")
         amount_dec = to_decimal(data.get("amount"), "amount")
-        amount = quantity_to_json(amount_dec)
-        reject_if(quantity <= 0, "Quantity must be greater than zero.")
+        reject_if(quantity_dec <= 0, "Quantity must be greater than zero.")
         reject_if(amount_dec <= 0, "Amount must be greater than zero.")
+        quantity = quantity_to_json(quantity_dec)
+        amount = quantity_to_json(amount_dec)
 
         if is_unit_word(item) and not has_exact_stocked_item(item, stocked_items or []):
             raise NeedsClarification(

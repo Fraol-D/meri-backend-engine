@@ -2,11 +2,12 @@ from typing import Any
 
 from app.services.events.base import reject_if, require_fields
 from app.services.normalization import (
-    as_number,
     as_non_empty_string,
     format_number,
     normalize_currency,
     normalize_date,
+    quantity_to_json,
+    to_decimal,
 )
 
 DEBT_DIRECTIONS = {"owed_to_business", "owed_by_business"}
@@ -26,8 +27,9 @@ class CustomerDebtHandler:
             },
         )
         customer = as_non_empty_string(data.get("customer"), "customer")
-        amount = as_number(data.get("amount"), "amount")
-        reject_if(amount <= 0, "Amount must be greater than zero.")
+        amount_dec = to_decimal(data.get("amount"), "amount")
+        reject_if(amount_dec <= 0, "Amount must be greater than zero.")
+        amount = quantity_to_json(amount_dec)
 
         direction = data.get("direction")
         if not isinstance(direction, str) or direction.strip() not in DEBT_DIRECTIONS:

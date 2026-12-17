@@ -1,10 +1,16 @@
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
 import uuid
 from datetime import datetime
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
+from app import business_time
 from app.models.ledger import EventLog
 from app.models.inventory import InventoryItem
 from app.core.errors import BusinessRuleValidationError, NeedsClarificationError
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
 
 async def process_sale_event(db: AsyncSession, business_id: str, language: str, data: dict) -> dict:
     item_name = data.get("item")
@@ -42,7 +48,7 @@ async def process_sale_event(db: AsyncSession, business_id: str, language: str, 
         amount=amount,
         currency=data.get("currency", "ETB"),
         customer=data.get("customer"),
-        event_date=datetime.strptime(data.get("date"), "%Y-%m-%d") if data.get("date") else datetime.utcnow()
+        event_date=datetime.strptime(data.get("date"), "%Y-%m-%d") if data.get("date") else business_time.business_now()
     )
     db.add(event_log)
     await db.flush()
@@ -55,6 +61,6 @@ async def process_sale_event(db: AsyncSession, business_id: str, language: str, 
             "quantity": quantity,
             "amount": amount,
             "currency": data.get("currency", "ETB"),
-            "date": data.get("date") or datetime.utcnow().strftime("%Y-%m-%d")
+            "date": data.get("date") or business_time.business_today().isoformat()
         }
     }
