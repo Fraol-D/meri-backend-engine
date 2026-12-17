@@ -1,4 +1,7 @@
-from app.business_time import business_today
+from datetime import date, datetime, timezone
+
+from app.business_time import BUSINESS_ZONE, business_today
+from app.services.query import period_bounds
 from tests.conftest import auth_headers
 
 
@@ -733,4 +736,259 @@ def test_inventory_value_variants_weighted_avg_item_filter_and_unknown_cost(clie
     exp_q = post_query(client, biz, "How much did I spend?")
     assert exp_q.status_code == 200
     assert exp_q.json()["query_type"] == "expenses_total"
+
+
+def _freeze_addis_day(monkeypatch, day: date) -> None:
+    frozen = datetime(day.year, day.month, day.day, 12, 0, tzinfo=BUSINESS_ZONE)
+    monkeypatch.setattr("app.business_time.business_now", lambda: frozen)
+
+
+def test_period_bounds_yesterday_last_week_last_month():
+    # Thursday 2026-10-08
+    thu = date(2026, 10, 8)
+    assert period_bounds("today", thu) == (date(2026, 10, 8), date(2026, 10, 8))
+    assert period_bounds("yesterday", thu) == (date(2026, 10, 7), date(2026, 10, 7))
+    assert period_bounds("week", thu) == (date(2026, 10, 5), date(2026, 10, 8))
+    assert period_bounds("last_week", thu) == (date(2026, 9, 28), date(2026, 10, 4))
+    assert period_bounds("month", thu) == (date(2026, 10, 1), date(2026, 10, 8))
+    assert period_bounds("last_month", thu) == (date(2026, 9, 1), date(2026, 9, 30))
+    assert period_bounds("all", thu) == (None, None)
+
+    # Monday 2026-10-05: last week is the full previous Mon-Sun
+    mon = date(2026, 10, 5)
+    assert period_bounds("week", mon) == (date(2026, 10, 5), date(2026, 10, 5))
+    assert period_bounds("last_week", mon) == (date(2026, 9, 28), date(2026, 10, 4))
+
+    # Monday across year boundary
+    assert period_bounds("last_week", date(2027, 1, 4)) == (date(2026, 12, 28), date(2027, 1, 3))
+
+    # 1st of January 2027: yesterday and last_month cross the year boundary
+    jan1 = date(2027, 1, 1)
+    assert period_bounds("yesterday", jan1) == (date(2026, 12, 31), date(2026, 12, 31))
+    assert period_bounds("last_month", jan1) == (date(2026, 12, 1), date(2026, 12, 31))
+
+    # Leap-year February boundary
+    mar1_leap = date(2028, 3, 1)
+    assert period_bounds("yesterday", mar1_leap) == (date(2028, 2, 29), date(2028, 2, 29))
+    assert period_bounds("last_month", mar1_leap) == (date(2028, 2, 1), date(2028, 2, 29))
+
+
+def test_sales_yesterday_and_item_filtered_shirts_uses_addis_calendar(client, monkeypatch):
+    # 2026-10-07 22:30 UTC is already 2026-10-08 01:30 in Africa/Addis_Ababa, so yesterday is 2026-10-07.
+    addis_now = datetime(2026, 10, 7, 22, 30, tzinfo=timezone.utc).astimezone(BUSINESS_ZONE)
+    monkeypatch.setattr("app.business_time.business_now", lambda: addis_now)
+
+    biz = "yesterday_shop"
+    sales = [
+        ("shirts", 1, 300, "2026-10-06"),
+        ("shirts", 3, 900, "2026-10-07"),
+        ("shirt", 2, 600, "2026-10-07"),
+        ("shoes", 1, 1000, "2026-10-07"),
+        ("shirts", 4, 1200, "2026-10-08"),
+    ]
+    for item, qty, amount, day in sales:
+        resp = post_event(
+            client,
+            {
+                "business_id": biz,
+                "language": "en",
+                "event_type": "sale",
+                "data": {"item": item, "quantity": qty, "amount": amount, "currency": "ETB", "date": day},
+            },
+        )
+        assert resp.status_code == 201
+
+    total_resp = post_query(client, biz, "How much did I sell yesterday?")
+    assert total_resp.status_code == 200
+    total_body = total_resp.json()
+    assert total_body["query_type"] == "sales_total"
+    assert total_body["result"]["amount"] == 2500
+    assert total_body["result"]["count"] == 3
+    assert total_body["result"]["period"] == {"start": "2026-10-07", "end": "2026-10-07"}
+    assert total_body["message"] == "You sold 2,500 ETB yesterday."
+
+    shirts_resp = post_query(client, biz, "How many shirts did I sell yesterday?")
+    assert shirts_resp.status_code == 200
+    shirts_body = shirts_resp.json()
+    assert shirts_body["query_type"] == "sales_total"
+    assert shirts_body["result"]["item"] == "shirts"
+    assert shirts_body["result"]["quantity"] == 5
+    assert shirts_body["result"]["amount"] == 1500
+    assert shirts_body["result"]["count"] == 2
+    assert shirts_body["result"]["period"] == {"start": "2026-10-07", "end": "2026-10-07"}
+    assert shirts_body["message"] == "You sold 1,500 ETB of shirts yesterday."
+
+
+def test_last_week_on_monday_returns_previous_monday_to_sunday(client, monkeypatch):
+    # Monday 2026-10-05 -> previous week is Mon 2026-09-28 .. Sun 2026-10-04
+    _freeze_addis_day(monkeypatch, date(2026, 10, 5))
+
+    biz = "monday_shop"
+    for day, amount in (
+        ("2026-09-27", 100),  # Sunday before last week (excluded)
+        ("2026-09-28", 250),  # Monday of last week (included)
+        ("2026-10-04", 350),  # Sunday of last week (included)
+        ("2026-10-05", 500),  # Monday of this week (excluded from last week)
+    ):
+        assert post_event(
+            client,
+            {
+                "business_id": biz,
+                "language": "en",
+                "event_type": "sale",
+                "data": {"item": "coffee", "quantity": 1, "amount": amount, "currency": "ETB", "date": day},
+            },
+        ).status_code == 201
+
+    last_week = post_query(client, biz, "How much did I sell last week?")
+    assert last_week.status_code == 200
+    lw_body = last_week.json()
+    assert lw_body["query_type"] == "sales_total"
+    assert lw_body["result"]["amount"] == 600
+    assert lw_body["result"]["count"] == 2
+    assert lw_body["result"]["period"] == {"start": "2026-09-28", "end": "2026-10-04"}
+    assert lw_body["message"] == "You sold 600 ETB last week."
+
+    this_week = post_query(client, biz, "How much did I sell this week?")
+    assert this_week.status_code == 200
+    tw_body = this_week.json()
+    assert tw_body["result"]["amount"] == 500
+    assert tw_body["result"]["period"] == {"start": "2026-10-05", "end": "2026-10-05"}
+
+
+def test_last_month_on_first_of_month_crosses_year_boundary(client, monkeypatch):
+    # 2027-01-01 -> last month is December 2026 (2026-12-01 .. 2026-12-31)
+    _freeze_addis_day(monkeypatch, date(2027, 1, 1))
+
+    biz = "new_year_shop"
+    for day, amount in (
+        ("2026-11-30", 100),
+        ("2026-12-01", 400),
+        ("2026-12-31", 700),
+        ("2027-01-01", 200),
+    ):
+        assert post_event(
+            client,
+            {
+                "business_id": biz,
+                "language": "en",
+                "event_type": "sale",
+                "data": {"item": "tea", "quantity": 1, "amount": amount, "currency": "ETB", "date": day},
+            },
+        ).status_code == 201
+
+    last_month = post_query(client, biz, "How much did I sell last month?")
+    assert last_month.status_code == 200
+    lm_body = last_month.json()
+    assert lm_body["query_type"] == "sales_total"
+    assert lm_body["result"]["amount"] == 1100
+    assert lm_body["result"]["count"] == 2
+    assert lm_body["result"]["period"] == {"start": "2026-12-01", "end": "2026-12-31"}
+    assert lm_body["message"] == "You sold 1,100 ETB last month."
+
+    yesterday = post_query(client, biz, "How much did I sell yesterday?")
+    assert yesterday.status_code == 200
+    y_body = yesterday.json()
+    assert y_body["result"]["amount"] == 700
+    assert y_body["result"]["period"] == {"start": "2026-12-31", "end": "2026-12-31"}
+    assert y_body["message"] == "You sold 700 ETB yesterday."
+
+
+def test_yesterday_last_week_last_month_for_expenses_and_purchases(client, monkeypatch):
+    # Thursday 2026-10-08: yesterday=10-07, last_week=09-28..10-04, last_month=09-01..09-30
+    _freeze_addis_day(monkeypatch, date(2026, 10, 8))
+
+    biz = "periods_all_types_shop"
+    for desc, amount, day in (
+        ("snacks", 150, "2026-10-08"),
+        ("delivery", 450, "2026-10-07"),
+        ("rent", 5000, "2026-10-01"),
+        ("fuel", 800, "2026-09-29"),
+        ("electricity", 1200, "2026-09-15"),
+        ("old_bill", 999, "2026-08-20"),
+    ):
+        assert post_event(
+            client,
+            {
+                "business_id": biz,
+                "language": "en",
+                "event_type": "expense",
+                "data": {"description": desc, "amount": amount, "currency": "ETB", "date": day},
+            },
+        ).status_code == 201
+
+    for item, qty, amount, day in (
+        ("shirts", 5, 2000, "2026-10-08"),
+        ("shirts", 10, 4000, "2026-10-07"),
+        ("shoes", 4, 6000, "2026-09-30"),
+        ("hats", 8, 1600, "2026-09-10"),
+        ("belts", 2, 500, "2026-08-15"),
+    ):
+        assert post_event(
+            client,
+            {
+                "business_id": biz,
+                "language": "en",
+                "event_type": "purchase",
+                "data": {"item": item, "quantity": qty, "amount": amount, "currency": "ETB", "date": day},
+            },
+        ).status_code == 201
+
+    exp_y = post_query(client, biz, "How much did I spend yesterday?").json()
+    assert exp_y["query_type"] == "expenses_total"
+    assert exp_y["result"]["amount"] == 450
+    assert exp_y["result"]["period"] == {"start": "2026-10-07", "end": "2026-10-07"}
+    assert exp_y["message"] == "You spent 450 ETB yesterday."
+
+    exp_lw_top = post_query(client, biz, "What were my biggest expenses last week?").json()
+    assert exp_lw_top["query_type"] == "expenses_top"
+    assert exp_lw_top["result"]["period"] == {"start": "2026-09-28", "end": "2026-10-04"}
+    assert [e["description"] for e in exp_lw_top["result"]["expenses"]] == ["rent", "fuel"]
+    assert "last week" in exp_lw_top["message"]
+
+    exp_lm = post_query(client, biz, "How much did I spend last month?").json()
+    assert exp_lm["query_type"] == "expenses_total"
+    assert exp_lm["result"]["amount"] == 2000  # 800 (09-29) + 1200 (09-15)
+    assert exp_lm["result"]["period"] == {"start": "2026-09-01", "end": "2026-09-30"}
+    assert exp_lm["message"] == "You spent 2,000 ETB last month."
+
+    purch_y = post_query(client, biz, "How much did I buy yesterday?").json()
+    assert purch_y["query_type"] == "purchases_total"
+    assert purch_y["result"]["amount"] == 4000
+    assert purch_y["result"]["period"] == {"start": "2026-10-07", "end": "2026-10-07"}
+    assert purch_y["message"] == "You spent 4,000 ETB on purchases yesterday."
+
+    purch_lw = post_query(client, biz, "What's the cost of my purchases last week?").json()
+    assert purch_lw["query_type"] == "purchases_total"
+    assert purch_lw["result"]["amount"] == 6000
+    assert purch_lw["result"]["period"] == {"start": "2026-09-28", "end": "2026-10-04"}
+    assert purch_lw["message"] == "You spent 6,000 ETB on purchases last week."
+
+    purch_lm = post_query(client, biz, "What's the cost of my purchases last month?").json()
+    assert purch_lm["query_type"] == "purchases_total"
+    assert purch_lm["result"]["amount"] == 7600  # 6000 (09-30) + 1600 (09-10)
+    assert purch_lm["result"]["period"] == {"start": "2026-09-01", "end": "2026-09-30"}
+    assert purch_lm["message"] == "You spent 7,600 ETB on purchases last month."
+
+
+def test_keyword_yesterday_item_name_does_not_filter_sales(client, monkeypatch):
+    _freeze_addis_day(monkeypatch, date(2026, 10, 8))
+    biz = "keyword_yesterday_shop"
+    for item, amount in (("yesterday", 50), ("shirts", 900)):
+        assert post_event(
+            client,
+            {
+                "business_id": biz,
+                "language": "en",
+                "event_type": "sale",
+                "data": {"item": item, "quantity": 1, "amount": amount, "date": "2026-10-07"},
+            },
+        ).status_code == 201
+
+    body = post_query(client, biz, "How much did I sell yesterday?").json()
+    assert body["success"] is True
+    assert body["query_type"] == "sales_total"
+    assert "item" not in body["result"]
+    assert body["result"]["amount"] == 950
+    assert body["result"]["period"] == {"start": "2026-10-07", "end": "2026-10-07"}
 

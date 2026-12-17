@@ -24,7 +24,15 @@ from app.services.normalization import (
     singular_token,
 )
 
-PeriodKind = Literal["today", "week", "month", "all"]
+PeriodKind = Literal[
+    "today",
+    "yesterday",
+    "week",
+    "last_week",
+    "month",
+    "last_month",
+    "all",
+]
 
 UNCLEAR_QUERY_MESSAGE = (
     "I could not tell what you want to know. Try asking about sales, expenses, "
@@ -36,8 +44,8 @@ ENGLISH_ONLY_QUERY_MESSAGE = (
 )
 
 UNSUPPORTED_PERIOD_MESSAGE = (
-    "I can answer for today, this week, this month, or everything recorded so far. "
-    "I couldn't use that time range."
+    "I can answer for today, yesterday, this week, last week, this month, last month, "
+    "or everything recorded so far. I couldn't use that time range."
 )
 
 MIXED_CURRENCY_MESSAGE = (
@@ -47,6 +55,7 @@ MIXED_CURRENCY_MESSAGE = (
 # Item names that collide with parser keywords are ignored as item matches.
 RESERVED_ITEM_WORDS = {
     "today",
+    "yesterday",
     "tonight",
     "week",
     "month",
@@ -117,10 +126,7 @@ CUSTOMER_STOPWORDS = {
 
 _UNSUPPORTED_PERIOD_RE = re.compile(
     r"("
-    r"\byesterday\b|"
     r"\btomorrow\b|"
-    r"\blast\s+week\b|"
-    r"\blast\s+month\b|"
     r"\blast\s+year\b|"
     r"\bnext\s+week\b|"
     r"\bnext\s+month\b|"
@@ -128,8 +134,8 @@ _UNSUPPORTED_PERIOD_RE = re.compile(
     r"\bpast\s+week\b|"
     r"\bpast\s+month\b|"
     r"\bthis\s+year\b|"
-    r"\blast\s+\d+\s+days?\b|"
-    r"\blast\s+seven\s+days\b|"
+    r"\b(?:last|past)\s+\d+\s+days?\b|"
+    r"\b(?:last|past)\s+seven\s+days\b|"
     r"\bon\s+\d{4}-\d{2}-\d{2}\b|"
     r"\b\d{4}-\d{2}-\d{2}\b|"
     r"\b\d{1,2}/\d{1,2}/\d{2,4}\b"
@@ -153,19 +159,34 @@ def period_bounds(kind: PeriodKind, today: date | None = None) -> tuple[date | N
     today = today if today is not None else business_today()
     if kind == "today":
         return today, today
+    if kind == "yesterday":
+        yesterday = today - timedelta(days=1)
+        return yesterday, yesterday
     if kind == "week":
         return today - timedelta(days=today.weekday()), today
+    if kind == "last_week":
+        this_week_start = today - timedelta(days=today.weekday())
+        return this_week_start - timedelta(days=7), this_week_start - timedelta(days=1)
     if kind == "month":
         return today.replace(day=1), today
+    if kind == "last_month":
+        last_month_end = today.replace(day=1) - timedelta(days=1)
+        return last_month_end.replace(day=1), last_month_end
     return None, None
 
 
 def _detect_period(text: str) -> PeriodKind:
-    if re.search(r"\btoday\b|\btonight\b", text):
+    if re.search(r"\byesterday\b", text, flags=re.IGNORECASE):
+        return "yesterday"
+    if re.search(r"\btoday\b|\btonight\b", text, flags=re.IGNORECASE):
         return "today"
-    if re.search(r"\bthis week\b|\bthe week\b", text):
+    if re.search(r"\blast\s+week\b", text, flags=re.IGNORECASE):
+        return "last_week"
+    if re.search(r"\bthis\s+week\b|\bthe\s+week\b", text, flags=re.IGNORECASE):
         return "week"
-    if re.search(r"\bthis month\b|\bthe month\b", text):
+    if re.search(r"\blast\s+month\b", text, flags=re.IGNORECASE):
+        return "last_month"
+    if re.search(r"\bthis\s+month\b|\bthe\s+month\b", text, flags=re.IGNORECASE):
         return "month"
     return "all"
 
@@ -420,10 +441,16 @@ def _period_result(start: date | None, end: date | None) -> dict[str, str] | Non
 def _period_phrase(kind: PeriodKind) -> str:
     if kind == "today":
         return " today"
+    if kind == "yesterday":
+        return " yesterday"
     if kind == "week":
         return " this week"
+    if kind == "last_week":
+        return " last week"
     if kind == "month":
         return " this month"
+    if kind == "last_month":
+        return " last month"
     return ""
 
 
