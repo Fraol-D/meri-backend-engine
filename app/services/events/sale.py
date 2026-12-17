@@ -67,3 +67,9 @@ class SaleHandler:
             f"Sale recorded successfully: {format_number(data['quantity'])} {data['item']} "
             f"for {format_number(data['amount'])} {data['currency']}."
         )
+
+    def update_message(self, data: dict[str, Any]) -> str:
+        return (
+            f"Sale updated: {format_number(data['quantity'])} {data['item']} "
+            f"for {format_number(data['amount'])} {data['currency']}."
+        )

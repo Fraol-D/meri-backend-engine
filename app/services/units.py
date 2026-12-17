@@ -3,10 +3,9 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import Event
+from app.models import Event, active_events_query
 from app.services.normalization import (
     decimal_from_value,
     normalize_item_name,
@@ -90,16 +89,19 @@ def unit_item_clarification_message(event_type: str, stocked_items: list[str]) -
     return "Which item did you sell? Please specify the item name instead of a unit."
 
 
-def get_stocked_item_names(db: Session, business_id: str) -> list[str]:
+def get_stocked_item_names(
+    db: Session,
+    business_id: str,
+    *,
+    exclude_event_id: str | None = None,
+) -> list[str]:
     """Return display names of items with on-hand quantity > 0 for this business."""
-    events = list(
-        db.scalars(
-            select(Event).where(
-                Event.business_id == business_id,
-                Event.event_type.in_(("purchase", "sale", "inventory_adjustment")),
-            )
-        ).all()
+    stmt = active_events_query(business_id).where(
+        Event.event_type.in_(("purchase", "sale", "inventory_adjustment")),
     )
+    if exclude_event_id is not None:
+        stmt = stmt.where(Event.id != exclude_event_id)
+    events = list(db.scalars(stmt).all())
     tracked: dict[str, dict[str, Any]] = {}
     for event in events:
         if not isinstance(event.data, dict):

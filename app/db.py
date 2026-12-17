@@ -2,7 +2,7 @@ from collections.abc import Generator
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import Engine, URL
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
@@ -230,7 +230,51 @@ def get_db() -> Generator[Session, None, None]:
         db.close()
 
 
-def init_db() -> None:
+EVENTS_BUSINESS_DELETED_INDEX = "ix_events_business_id_deleted_at"
+
+
+def _migrate_events_table(bind_engine: Engine) -> None:
+    """Additive-only, idempotent startup migration for the events table."""
+    inspector = inspect(bind_engine)
+    if not inspector.has_table("events"):
+        return
+
+    existing_columns = {col["name"] for col in inspector.get_columns("events")}
+    dialect_name = bind_engine.dialect.name
+    is_postgres = dialect_name == "postgresql"
+    ts_type = "TIMESTAMP WITH TIME ZONE" if is_postgres else "DATETIME"
+    add_col_clause = "ADD COLUMN IF NOT EXISTS" if is_postgres else "ADD COLUMN"
+
+    statements: list[str] = []
+    if "updated_at" not in existing_columns:
+        statements.append(f"ALTER TABLE events {add_col_clause} updated_at {ts_type}")
+    if "deleted_at" not in existing_columns:
+        statements.append(f"ALTER TABLE events {add_col_clause} deleted_at {ts_type}")
+
+    existing_indexes = {idx["name"] for idx in inspector.get_indexes("events")}
+    if EVENTS_BUSINESS_DELETED_INDEX not in existing_indexes:
+        if dialect_name in {"postgresql", "sqlite"}:
+            statements.append(
+                f"CREATE INDEX IF NOT EXISTS {EVENTS_BUSINESS_DELETED_INDEX} "
+                "ON events (business_id, deleted_at)"
+            )
+        else:
+            statements.append(
+                f"CREATE INDEX {EVENTS_BUSINESS_DELETED_INDEX} "
+                "ON events (business_id, deleted_at)"
+            )
+
+    if not statements:
+        return
+
+    with bind_engine.begin() as conn:
+        for stmt in statements:
+            conn.execute(text(stmt))
+
+
+def init_db(bind_engine: Engine | None = None) -> None:
     from app import models  # noqa: F401
 
-    Base.metadata.create_all(bind=engine)
+    target_engine = bind_engine if bind_engine is not None else engine
+    Base.metadata.create_all(bind=target_engine)
+    _migrate_events_table(target_engine)

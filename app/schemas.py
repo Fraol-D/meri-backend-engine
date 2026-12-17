@@ -41,6 +41,48 @@ class EventSuccessResponse(BaseModel):
     message: str
 
 
+class EventRecord(BaseModel):
+    id: str
+    event_type: str
+    language: str
+    data: dict[str, Any]
+    created_at: str
+    updated_at: str | None = None
+
+
+class EventListResponse(BaseModel):
+    success: Literal[True] = True
+    items: list[EventRecord]
+    total: int
+    limit: int
+    offset: int
+
+
+class EventRecordResponse(BaseModel):
+    success: Literal[True] = True
+    event: EventRecord
+
+
+class EventUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    data: dict[str, Any]
+    business_id: str | None = None
+
+
+class EventUpdateResponse(BaseModel):
+    success: Literal[True] = True
+    event: EventRecord
+    message: str
+
+
+class EventDeleteResponse(BaseModel):
+    success: Literal[True] = True
+    event_id: str
+    deleted_at: str
+    message: str
+
+
 class QueryRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

@@ -48,3 +48,9 @@ class PurchaseHandler:
             f"Purchase recorded successfully: {format_number(data['quantity'])} {data['item']} "
             f"for {format_number(data['amount'])} {data['currency']}."
         )
+
+    def update_message(self, data: dict[str, Any]) -> str:
+        return (
+            f"Purchase updated: {format_number(data['quantity'])} {data['item']} "
+            f"for {format_number(data['amount'])} {data['currency']}."
+        )

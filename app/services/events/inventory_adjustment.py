@@ -62,3 +62,11 @@ class InventoryAdjustmentHandler:
             f"Inventory adjustment recorded: {data['item']} {direction} by "
             f"{format_number(abs(quantity))}."
         )
+
+    def update_message(self, data: dict[str, Any]) -> str:
+        quantity = data["quantity"]
+        direction = "increased" if quantity > 0 else "decreased"
+        return (
+            f"Inventory adjustment updated: {data['item']} {direction} by "
+            f"{format_number(abs(quantity))}."
+        )

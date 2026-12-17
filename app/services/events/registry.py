@@ -64,6 +64,12 @@ def assert_idempotent_match(
     language: str,
     data: dict[str, Any],
 ) -> None:
+    if existing.deleted_at is not None:
+        raise AppError(
+            "IDEMPOTENCY_CONFLICT",
+            "Idempotency-Key refers to a deleted event.",
+            status_code=409,
+        )
     if (
         existing.business_id != business_id
         or existing.event_type != event_type
@@ -77,6 +83,42 @@ def assert_idempotent_match(
         )
 
 
+def validate_event_data(
+    event_type: str,
+    data: dict[str, Any],
+    *,
+    db: Session | None = None,
+    business_id: str | None = None,
+    exclude_event_id: str | None = None,
+) -> tuple[EventHandler, dict[str, Any]]:
+    if not isinstance(data, dict):
+        raise ValidationFailed("data must be an object.")
+
+    handler = get_handler(event_type.strip())
+    stocked_items: list[str] | None = None
+    if (
+        db is not None
+        and business_id is not None
+        and handler.event_type in {"sale", "inventory_adjustment"}
+        and isinstance(data.get("item"), str)
+        and is_unit_word(data["item"])
+    ):
+        stocked_items = get_stocked_item_names(
+            db, business_id, exclude_event_id=exclude_event_id
+        )
+
+    try:
+        if handler.event_type in {"sale", "inventory_adjustment"}:
+            normalized = handler.validate(data, stocked_items=stocked_items)
+        else:
+            normalized = handler.validate(data)
+    except ValueError as exc:
+        raise ValidationFailed(str(exc)) from exc
+    except NeedsClarification:
+        raise
+    return handler, normalized
+
+
 def validate_event_request(
     payload: EventRequest,
     *,
@@ -88,28 +130,13 @@ def validate_event_request(
     language = payload.language.strip()
     if not language:
         raise ValidationFailed("language is required.")
-    if not isinstance(payload.data, dict):
-        raise ValidationFailed("data must be an object.")
 
-    handler = get_handler(payload.event_type.strip())
-    stocked_items: list[str] | None = None
-    if (
-        db is not None
-        and handler.event_type in {"sale", "inventory_adjustment"}
-        and isinstance(payload.data.get("item"), str)
-        and is_unit_word(payload.data["item"])
-    ):
-        stocked_items = get_stocked_item_names(db, business_id)
-
-    try:
-        if handler.event_type in {"sale", "inventory_adjustment"}:
-            normalized = handler.validate(payload.data, stocked_items=stocked_items)
-        else:
-            normalized = handler.validate(payload.data)
-    except ValueError as exc:
-        raise ValidationFailed(str(exc)) from exc
-    except NeedsClarification:
-        raise
+    handler, normalized = validate_event_data(
+        payload.event_type,
+        payload.data,
+        db=db,
+        business_id=business_id,
+    )
     return handler, business_id, language, normalized
 
 

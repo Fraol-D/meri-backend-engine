@@ -1,29 +1,67 @@
+from datetime import date, datetime, timezone
+import re
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Header, status
+from fastapi import APIRouter, Depends, Header, Query, status
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.v1.dependencies import get_authenticated_business_id
 from app.db import get_db
-from app.errors import AppError
-from app.models import Event
-from app.schemas import EventPayload, EventRequest, EventSuccessResponse
+from app.errors import AppError, NotFoundError, ValidationFailed
+from app.models import Event, active_events_query, utcnow
+from app.schemas import (
+    EventDeleteResponse,
+    EventListResponse,
+    EventPayload,
+    EventRecord,
+    EventRecordResponse,
+    EventRequest,
+    EventSuccessResponse,
+    EventUpdateRequest,
+    EventUpdateResponse,
+    SUPPORTED_EVENT_TYPES,
+)
 from app.services.events.registry import (
     assert_idempotent_match,
     idempotent_event_id,
     normalize_idempotency_key,
+    validate_event_data,
     validate_event_request,
 )
 
 router = APIRouter()
 
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_SUPPORTED_TYPE_SET = frozenset(SUPPORTED_EVENT_TYPES)
+_MIN_UTC = datetime.min.replace(tzinfo=timezone.utc)
 
-def _persistence_error() -> AppError:
+
+def _persistence_error(message: str = "Failed to save event.") -> AppError:
     return AppError(
         "PERSISTENCE_ERROR",
-        "Failed to save event.",
+        message,
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+    )
+
+
+def _iso_utc(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.isoformat()
+
+
+def _event_record(event: Event) -> EventRecord:
+    return EventRecord(
+        id=event.id,
+        event_type=event.event_type,
+        language=event.language,
+        data=dict(event.data) if isinstance(event.data, dict) else {},
+        created_at=_iso_utc(event.created_at) or "",
+        updated_at=_iso_utc(event.updated_at),
     )
 
 
@@ -35,6 +73,199 @@ def _event_response(event: Event, message: str) -> EventSuccessResponse:
             data=dict(event.data),
         ),
         message=message,
+    )
+
+
+def _parse_types_filter(raw_types: str | None) -> list[str] | None:
+    if raw_types is None or not raw_types.strip():
+        return None
+    parsed: list[str] = []
+    seen: set[str] = set()
+    for part in raw_types.split(","):
+        token = part.strip()
+        if not token or token not in _SUPPORTED_TYPE_SET:
+            supported = ", ".join(SUPPORTED_EVENT_TYPES)
+            raise ValidationFailed(
+                f"Unsupported event_type '{token}'. Supported types: {supported}."
+            )
+        if token not in seen:
+            seen.add(token)
+            parsed.append(token)
+    return parsed
+
+
+def _parse_iso_date_param(raw_value: str | None, field: str) -> date | None:
+    if raw_value is None:
+        return None
+    cleaned = raw_value.strip()
+    if not cleaned or not _ISO_DATE_RE.match(cleaned):
+        raise ValidationFailed(f"{field} must be an ISO date (YYYY-MM-DD).")
+    try:
+        return date.fromisoformat(cleaned)
+    except ValueError as exc:
+        raise ValidationFailed(f"{field} must be an ISO date (YYYY-MM-DD).") from exc
+
+
+def _event_date_value(event: Event) -> str:
+    if isinstance(event.data, dict):
+        raw = event.data.get("date")
+        if isinstance(raw, str):
+            return raw.strip()
+    return ""
+
+
+def _event_created_at_utc(event: Event) -> datetime:
+    if event.created_at is None:
+        return _MIN_UTC
+    if event.created_at.tzinfo is None:
+        return event.created_at.replace(tzinfo=timezone.utc)
+    return event.created_at.astimezone(timezone.utc)
+
+
+@router.get("/events", response_model=EventListResponse)
+def list_events(
+    types: str | None = Query(default=None),
+    start: str | None = Query(default=None),
+    end: str | None = Query(default=None),
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+    business_id: str = Depends(get_authenticated_business_id),
+) -> EventListResponse:
+    parsed_types = _parse_types_filter(types)
+    start_date = _parse_iso_date_param(start, "start")
+    end_date = _parse_iso_date_param(end, "end")
+    if start_date is not None and end_date is not None and start_date > end_date:
+        raise ValidationFailed("start date must not be after end date.")
+
+    stmt = active_events_query(business_id)
+    if parsed_types:
+        stmt = stmt.where(Event.event_type.in_(parsed_types))
+
+    events = list(db.scalars(stmt).all())
+
+    start_iso = start_date.isoformat() if start_date is not None else None
+    end_iso = end_date.isoformat() if end_date is not None else None
+    if start_iso is not None or end_iso is not None:
+        filtered: list[Event] = []
+        for event in events:
+            event_day = _event_date_value(event)
+            if not event_day:
+                continue
+            if start_iso is not None and event_day < start_iso:
+                continue
+            if end_iso is not None and event_day > end_iso:
+                continue
+            filtered.append(event)
+    else:
+        filtered = events
+
+    # Deterministic order: data.date desc, created_at desc, id asc.
+    filtered.sort(key=lambda e: e.id)
+    filtered.sort(
+        key=lambda e: (_event_date_value(e), _event_created_at_utc(e)),
+        reverse=True,
+    )
+
+    total = len(filtered)
+    page = filtered[offset : offset + limit]
+    return EventListResponse(
+        items=[_event_record(event) for event in page],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get("/events/{event_id}", response_model=EventRecordResponse)
+def get_event(
+    event_id: str,
+    db: Session = Depends(get_db),
+    business_id: str = Depends(get_authenticated_business_id),
+) -> EventRecordResponse:
+    event = db.scalar(active_events_query(business_id).where(Event.id == event_id))
+    if event is None:
+        raise NotFoundError("Record not found.")
+    return EventRecordResponse(event=_event_record(event))
+
+
+@router.patch("/events/{event_id}", response_model=EventUpdateResponse)
+def update_event(
+    event_id: str,
+    payload: EventUpdateRequest,
+    db: Session = Depends(get_db),
+    business_id: str = Depends(get_authenticated_business_id),
+) -> EventUpdateResponse:
+    try:
+        event = db.scalar(active_events_query(business_id).where(Event.id == event_id))
+    except Exception as exc:
+        db.rollback()
+        raise _persistence_error("Failed to load event.") from exc
+    if event is None:
+        raise NotFoundError("Record not found.")
+
+    handler, normalized = validate_event_data(
+        event.event_type,
+        payload.data,
+        db=db,
+        business_id=business_id,
+        exclude_event_id=event.id,
+    )
+
+    event.data = dict(normalized)
+    event.updated_at = utcnow()
+    message = handler.update_message(normalized)
+
+    try:
+        db.flush()
+        record = _event_record(event)
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        raise _persistence_error("Failed to update event.") from exc
+
+    return EventUpdateResponse(event=record, message=message)
+
+
+@router.delete("/events/{event_id}", response_model=EventDeleteResponse)
+def delete_event(
+    event_id: str,
+    db: Session = Depends(get_db),
+    business_id: str = Depends(get_authenticated_business_id),
+) -> EventDeleteResponse:
+    try:
+        event = db.scalar(
+            select(Event).where(Event.id == event_id, Event.business_id == business_id)
+        )
+    except Exception as exc:
+        db.rollback()
+        raise _persistence_error("Failed to load event.") from exc
+    if event is None:
+        raise NotFoundError("Record not found.")
+
+    if event.deleted_at is not None:
+        return EventDeleteResponse(
+            event_id=event.id,
+            deleted_at=_iso_utc(event.deleted_at) or "",
+            message="Record deleted.",
+        )
+
+    now = utcnow()
+    event.deleted_at = now
+    event_id_out = event.id
+    deleted_at_out = _iso_utc(now) or ""
+
+    try:
+        db.flush()
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        raise _persistence_error("Failed to delete event.") from exc
+
+    return EventDeleteResponse(
+        event_id=event_id_out,
+        deleted_at=deleted_at_out,
+        message="Record deleted.",
     )
 
 

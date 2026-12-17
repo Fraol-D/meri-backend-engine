@@ -6,12 +6,11 @@ from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any, Literal
 
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.business_time import business_today
 from app.errors import NeedsClarification
-from app.models import Event
+from app.models import Event, active_events_query
 from app.services.normalization import (
     DEFAULT_CURRENCY,
     decimal_from_value,
@@ -429,9 +428,7 @@ def _period_phrase(kind: PeriodKind) -> str:
 
 
 def _load_events(db: Session, business_id: str) -> list[Event]:
-    return list(
-        db.scalars(select(Event).where(Event.business_id == business_id)).all()
-    )
+    return list(db.scalars(active_events_query(business_id)).all())
 
 
 def _known_items(events: list[Event]) -> list[str]:
