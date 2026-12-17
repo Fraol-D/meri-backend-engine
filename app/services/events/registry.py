@@ -10,10 +10,12 @@ from app.models import Event
 from app.schemas import EventRequest, SUPPORTED_EVENT_TYPES
 from app.services.events.base import EventHandler
 from app.services.events.customer_debt import CustomerDebtHandler
+from app.services.events.debt_payment import DebtPaymentHandler
 from app.services.events.expense import ExpenseHandler
 from app.services.events.inventory_adjustment import InventoryAdjustmentHandler
 from app.services.events.purchase import PurchaseHandler
 from app.services.events.sale import SaleHandler
+from app.services.inventory import enforce_sale_stock_guard
 from app.services.units import get_stocked_item_names, is_unit_word
 
 _IDEMPOTENCY_NAMESPACE = UUID("8f1a7c4e-9a2d-4c5b-b3e1-6d4f8a9c2e10")
@@ -26,6 +28,7 @@ _HANDLERS: dict[str, EventHandler] = {
         PurchaseHandler(),
         InventoryAdjustmentHandler(),
         CustomerDebtHandler(),
+        DebtPaymentHandler(),
     )
 }
 
@@ -145,6 +148,7 @@ def process_event(
     payload: EventRequest,
     *,
     idempotency_key: str | None = None,
+    allow_oversell: bool = False,
 ) -> tuple[Event, str]:
     cleaned_key = normalize_idempotency_key(idempotency_key)
     handler, business_id, language, normalized = validate_event_request(payload, db=db)
@@ -165,6 +169,9 @@ def process_event(
                 data=normalized,
             )
             return existing, handler.success_message(existing.data)
+
+    if handler.event_type == "sale" and not allow_oversell:
+        enforce_sale_stock_guard(db, business_id, normalized)
 
     event = Event(
         id=event_id,

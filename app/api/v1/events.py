@@ -30,6 +30,7 @@ from app.services.events.registry import (
     validate_event_data,
     validate_event_request,
 )
+from app.services.inventory import enforce_sale_stock_guard
 
 router = APIRouter()
 
@@ -193,6 +194,7 @@ def get_event(
 def update_event(
     event_id: str,
     payload: EventUpdateRequest,
+    allow_oversell: bool = Query(default=False),
     db: Session = Depends(get_db),
     business_id: str = Depends(get_authenticated_business_id),
 ) -> EventUpdateResponse:
@@ -211,6 +213,13 @@ def update_event(
         business_id=business_id,
         exclude_event_id=event.id,
     )
+    if handler.event_type == "sale" and not allow_oversell:
+        enforce_sale_stock_guard(
+            db,
+            business_id,
+            normalized,
+            exclude_event_id=event.id,
+        )
 
     event.data = dict(normalized)
     event.updated_at = utcnow()
@@ -276,6 +285,7 @@ def delete_event(
 )
 def create_event(
     payload: EventRequest,
+    allow_oversell: bool = Query(default=False),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     db: Session = Depends(get_db),
     business_id: str = Depends(get_authenticated_business_id),
@@ -307,6 +317,9 @@ def create_event(
                 data=normalized,
             )
             return _event_response(existing, handler.success_message(existing.data))
+
+    if handler.event_type == "sale" and not allow_oversell:
+        enforce_sale_stock_guard(db, clean_business_id, normalized)
 
     event = Event(
         id=event_id,
