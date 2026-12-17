@@ -992,3 +992,104 @@ def test_keyword_yesterday_item_name_does_not_filter_sales(client, monkeypatch):
     assert body["result"]["amount"] == 950
     assert body["result"]["period"] == {"start": "2026-10-07", "end": "2026-10-07"}
 
+
+def test_inventory_quantity_never_stocked_vs_stocked(client):
+    biz = "never_stocked_shop"
+
+    # 1. Empty business -> never stocked
+    empty_resp = post_query(client, biz, "How many umbrellas do I have left?")
+    assert empty_resp.status_code == 200
+    empty_body = empty_resp.json()
+    assert empty_body["query_type"] == "inventory_quantity"
+    assert empty_body["result"] == {"item": "umbrellas", "quantity": 0, "in_inventory": False}
+    assert empty_body["message"] == "You haven't added umbrellas to your stock yet."
+
+    are_resp = post_query(client, biz, "How many umbrellas are in stock?")
+    assert are_resp.status_code == 200
+    assert are_resp.json()["result"] == {"item": "umbrellas", "quantity": 0, "in_inventory": False}
+    assert are_resp.json()["message"] == "You haven't added umbrellas to your stock yet."
+
+    # 2. Non-stock event (expense with an item key) does NOT make an item stocked
+    assert post_event(
+        client,
+        {
+            "business_id": biz,
+            "language": "en",
+            "event_type": "expense",
+            "data": {"description": "display stand", "item": "umbrellas", "amount": 300},
+        },
+    ).status_code == 201
+    exp_only = post_query(client, biz, "How many umbrellas do I have left?").json()
+    assert exp_only["result"] == {"item": "umbrellas", "quantity": 0, "in_inventory": False}
+    assert exp_only["message"] == "You haven't added umbrellas to your stock yet."
+
+    # 3. Stocked item via purchase -> in_inventory True, matches singular/plural & case
+    assert post_event(
+        client,
+        {
+            "business_id": biz,
+            "language": "en",
+            "event_type": "purchase",
+            "data": {"item": "Shirts", "quantity": 10, "amount": 5000, "currency": "ETB"},
+        },
+    ).status_code == 201
+    stocked_body = post_query(client, biz, "How many shirt do I have left?").json()
+    assert stocked_body["query_type"] == "inventory_quantity"
+    assert stocked_body["result"] == {"item": "shirt", "quantity": 10, "in_inventory": True}
+    assert stocked_body["message"] == "You have 10 shirt left."
+
+    # Unrelated never-stocked item still returns in_inventory False
+    other_body = post_query(client, biz, "How many jackets do I have?").json()
+    assert other_body["result"] == {"item": "jackets", "quantity": 0, "in_inventory": False}
+    assert other_body["message"] == "You haven't added jackets to your stock yet."
+
+    # 4. Stocked item sold down to 0 still has active stock events -> in_inventory True
+    assert post_event(
+        client,
+        {
+            "business_id": biz,
+            "language": "en",
+            "event_type": "sale",
+            "data": {"item": "shirts", "quantity": 10, "amount": 8000, "currency": "ETB"},
+        },
+    ).status_code == 201
+    sold_out_body = post_query(client, biz, "How many shirts do I have left?").json()
+    assert sold_out_body["result"] == {"item": "shirts", "quantity": 0, "in_inventory": True}
+    assert sold_out_body["message"] == "You have 0 shirts left."
+
+    # 5. Active inventory_adjustment counts as in_inventory True, then soft-delete reverts to False
+    adj_resp = post_event(
+        client,
+        {
+            "business_id": biz,
+            "language": "en",
+            "event_type": "inventory_adjustment",
+            "data": {"item": "Hats", "quantity": 3, "reason": "opening count"},
+        },
+    )
+    assert adj_resp.status_code == 201
+    adj_id = adj_resp.json()["event"]["id"]
+    hat_body = post_query(client, biz, "How many hats do I have left?").json()
+    assert hat_body["result"] == {"item": "hats", "quantity": 3, "in_inventory": True}
+    assert hat_body["message"] == "You have 3 hats left."
+
+    assert client.delete(f"/api/v1/events/{adj_id}", headers=auth_headers(biz)).status_code == 200
+    deleted_hat_body = post_query(client, biz, "How many hats do I have left?").json()
+    assert deleted_hat_body["result"] == {"item": "hats", "quantity": 0, "in_inventory": False}
+    assert deleted_hat_body["message"] == "You haven't added hats to your stock yet."
+
+    # 6. Active sale alone (untracked item) counts as in_inventory True
+    assert post_event(
+        client,
+        {
+            "business_id": biz,
+            "language": "en",
+            "event_type": "sale",
+            "data": {"item": "scarves", "quantity": 2, "amount": 600, "currency": "ETB"},
+        },
+    ).status_code == 201
+    sale_only_body = post_query(client, biz, "How many scarves do I have left?").json()
+    assert sale_only_body["result"] == {"item": "scarves", "quantity": -2, "in_inventory": True}
+    assert sale_only_body["message"] == "You have -2 scarves left."
+
+
