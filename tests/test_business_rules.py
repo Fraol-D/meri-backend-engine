@@ -127,10 +127,10 @@ def test_unsupported_time_phrases_clarify(client):
         },
     )
     for question in (
-        "How much did I sell yesterday?",
-        "How much did I sell last week?",
-        "How much did I sell last month?",
+        "How much did I sell tomorrow?",
+        "How much did I sell next week?",
         "How much did I sell in the last 7 days?",
+        "How much did I sell in the past 7 days?",
         "How much did I sell on 2026-09-17?",
     ):
         response = post_query(client, question)
@@ -140,6 +140,9 @@ def test_unsupported_time_phrases_clarify(client):
         assert body["status"] == "needs_clarification"
         assert body["error"]["code"] == "NEEDS_CLARIFICATION"
         assert "period" in body["missing_fields"]
+        assert "yesterday" in body["message"]
+        assert "last week" in body["message"]
+        assert "last month" in body["message"]
 
 
 def test_all_time_sales_when_no_period_is_given(client):
