@@ -215,6 +215,7 @@ def update_event(
         db=db,
         business_id=business_id,
         exclude_event_id=event.id,
+        existing_data=event.data if isinstance(event.data, dict) else None,
     )
     if (
         handler.event_type == "sale"

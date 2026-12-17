@@ -1,13 +1,23 @@
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import re
 from typing import Any
 
-from app.business_time import business_today
+from app import business_time
+from app.errors import NeedsClarification
 
 DEFAULT_CURRENCY = "ETB"
 MAX_AMOUNT = Decimal("1000000000000")
 MAX_QUANTITY = Decimal("1000000000")
 _TWO_PLACES = Decimal("0.01")
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+INVALID_EVENT_DATE_MESSAGE = (
+    "That date isn't a real calendar date. Use YYYY-MM-DD, for example 2026-12-17."
+)
+FUTURE_EVENT_DATE_MESSAGE = (
+    "This date is in the future. Records can only be saved for today or earlier."
+)
 
 _SINGULAR_WORD_ENDINGS = ("ss", "us", "is", "ws")
 _ES_PLURAL_ENDINGS = ("sses", "shes", "ches", "xes", "zes")
@@ -175,20 +185,28 @@ def optional_string(value: Any, field: str) -> str | None:
     return value.strip()
 
 
-def normalize_date(value: Any) -> str:
+def normalize_date(value: Any, *, today: date | None = None) -> str:
+    today_date = today if today is not None else business_time.business_today()
     if is_blank(value):
-        return business_today().isoformat()
-    if isinstance(value, date) and not isinstance(value, datetime):
-        return value.isoformat()
+        return today_date.isoformat()
     if isinstance(value, datetime):
-        return value.date().isoformat()
-    if isinstance(value, str):
+        parsed = value.date()
+    elif isinstance(value, date):
+        parsed = value
+    elif isinstance(value, str):
         text = value.strip()
+        if not _ISO_DATE_RE.match(text):
+            raise NeedsClarification(INVALID_EVENT_DATE_MESSAGE, ["date"])
         try:
-            return date.fromisoformat(text).isoformat()
+            parsed = date.fromisoformat(text)
         except ValueError as exc:
-            raise ValueError("date must be an ISO date (YYYY-MM-DD).") from exc
-    raise ValueError("date must be an ISO date (YYYY-MM-DD).")
+            raise NeedsClarification(INVALID_EVENT_DATE_MESSAGE, ["date"]) from exc
+    else:
+        raise NeedsClarification(INVALID_EVENT_DATE_MESSAGE, ["date"])
+
+    if parsed > today_date:
+        raise NeedsClarification(FUTURE_EVENT_DATE_MESSAGE, ["date"])
+    return parsed.isoformat()
 
 
 def normalize_currency(value: Any) -> str:

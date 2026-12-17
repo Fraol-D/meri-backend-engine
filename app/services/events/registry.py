@@ -16,6 +16,7 @@ from app.services.events.inventory_adjustment import InventoryAdjustmentHandler
 from app.services.events.purchase import PurchaseHandler
 from app.services.events.sale import SaleHandler
 from app.services.inventory import enforce_sale_stock_guard
+from app.services.normalization import is_blank
 from app.services.units import get_stocked_item_names, is_unit_word
 
 _IDEMPOTENCY_NAMESPACE = UUID("8f1a7c4e-9a2d-4c5b-b3e1-6d4f8a9c2e10")
@@ -86,6 +87,16 @@ def assert_idempotent_match(
         )
 
 
+def _same_stored_date(incoming: Any, stored: Any) -> bool:
+    if is_blank(incoming) or is_blank(stored):
+        return False
+    if type(incoming) is not type(stored):
+        return False
+    if isinstance(incoming, str) and isinstance(stored, str):
+        return incoming.strip() == stored.strip()
+    return incoming == stored
+
+
 def validate_event_data(
     event_type: str,
     data: dict[str, Any],
@@ -93,6 +104,7 @@ def validate_event_data(
     db: Session | None = None,
     business_id: str | None = None,
     exclude_event_id: str | None = None,
+    existing_data: dict[str, Any] | None = None,
 ) -> tuple[EventHandler, dict[str, Any]]:
     if not isinstance(data, dict):
         raise ValidationFailed("data must be an object.")
@@ -110,15 +122,31 @@ def validate_event_data(
             db, business_id, exclude_event_id=exclude_event_id
         )
 
+    preserve_date: Any = None
+    has_preserved_date = False
+    validation_data = data
+    if (
+        existing_data is not None
+        and "date" in data
+        and _same_stored_date(data.get("date"), existing_data.get("date"))
+    ):
+        preserve_date = existing_data.get("date")
+        has_preserved_date = True
+        validation_data = dict(data)
+        validation_data["date"] = None
+
     try:
         if handler.event_type in {"sale", "inventory_adjustment"}:
-            normalized = handler.validate(data, stocked_items=stocked_items)
+            normalized = handler.validate(validation_data, stocked_items=stocked_items)
         else:
-            normalized = handler.validate(data)
+            normalized = handler.validate(validation_data)
     except ValueError as exc:
         raise ValidationFailed(str(exc)) from exc
     except NeedsClarification:
         raise
+
+    if has_preserved_date:
+        normalized["date"] = preserve_date
     return handler, normalized
 
 

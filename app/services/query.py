@@ -256,12 +256,12 @@ def _detect_item(text: str, known_items: list[str]) -> str | None:
     if mentions:
         return max(mentions, key=len)
     match = re.search(
-        r"how many\s+([a-z0-9][a-z0-9\s-]{0,40}?)(?:\s+did|\s+do|\s+have|\s+left|\s+in|\?|$)",
+        r"how many\s+([a-z0-9][a-z0-9\s-]{0,40}?)(?:\s+did|\s+do|\s+are|\s+is|\s+have|\s+left|\s+in|\?|$)",
         text,
     )
     if match:
         item = match.group(1).strip()
-        item = re.sub(r"\b(did|do|have|left|in|stock|i)\b", "", item).strip()
+        item = " ".join(re.sub(r"\b(did|do|are|is|have|left|in|stock|i)\b", "", item).split())
         if item and normalize_key(item) not in RESERVED_ITEM_WORDS:
             return item
     val_match = re.search(
@@ -496,14 +496,24 @@ def _sum_amounts(
     return total, matched
 
 
-def _inventory_quantity(events: list[Event], item: str) -> Decimal:
-    """On-hand quantity for one item, matched by conservative item normalization.
+def _inventory_quantity_state(events: list[Event], item: str) -> tuple[Decimal, bool]:
+    """Return (on_hand_quantity, in_inventory) for one item using inventory normalization.
 
+    in_inventory is True iff at least one active purchase, inventory_adjustment,
+    or sale event matches the normalized item name.
     purchase +quantity, sale -quantity, inventory_adjustment +signed quantity.
     """
     item_key = normalize_item_name(item)
     entry = compute_inventory_state(events).get(item_key)
-    return entry["quantity"] if entry is not None else Decimal("0")
+    if entry is None:
+        return Decimal("0"), False
+    return entry["quantity"], True
+
+
+def _inventory_quantity(events: list[Event], item: str) -> Decimal:
+    """On-hand quantity for one item, matched by conservative item normalization."""
+    quantity, _in_inventory = _inventory_quantity_state(events, item)
+    return quantity
 
 
 def _compute_inventory_value(events: list[Event], item_filter: str | None = None) -> dict[str, Any]:
@@ -735,9 +745,13 @@ def answer_query(
 
     if intent.query_type == "inventory_quantity":
         assert intent.item is not None
-        quantity = _inventory_quantity(events, intent.item)
+        quantity, in_inventory = _inventory_quantity_state(events, intent.item)
+        if not in_inventory:
+            result = {"item": intent.item, "quantity": 0, "in_inventory": False}
+            message = f"You haven't added {intent.item} to your stock yet."
+            return {"query_type": "inventory_quantity", "result": result, "message": message}
         qty = quantity_to_json(quantity)
-        result = {"item": intent.item, "quantity": qty}
+        result = {"item": intent.item, "quantity": qty, "in_inventory": True}
         message = f"You have {format_number(qty)} {intent.item} left."
         return {"query_type": "inventory_quantity", "result": result, "message": message}
 
