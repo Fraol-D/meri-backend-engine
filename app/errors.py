@@ -21,6 +21,11 @@ class AuthenticationFailed(AppError):
         super().__init__("UNAUTHORIZED", message, status_code=401)
 
 
+class NotFoundError(AppError):
+    def __init__(self, message: str = "Record not found."):
+        super().__init__("NOT_FOUND", message, status_code=404)
+
+
 class NeedsClarification(Exception):
     def __init__(self, message: str, missing_fields: list[str] | None = None):
         self.message = message

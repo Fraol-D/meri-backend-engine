@@ -44,3 +44,9 @@ class ExpenseHandler:
             f"Expense recorded successfully: {format_number(data['amount'])} {data['currency']} "
             f"for {data['description']}."
         )
+
+    def update_message(self, data: dict[str, Any]) -> str:
+        return (
+            f"Expense updated: {format_number(data['amount'])} {data['currency']} "
+            f"for {data['description']}."
+        )

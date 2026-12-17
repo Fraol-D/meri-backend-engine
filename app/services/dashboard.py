@@ -4,11 +4,10 @@ from datetime import date
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.business_time import BUSINESS_ZONE, business_today
-from app.models import Event
+from app.models import Event, active_events_query
 from app.schemas import (
     CustomerDebtBreakdown,
     CustomerDebtMetric,
@@ -118,11 +117,10 @@ def compute_dashboard_metrics(
     """Compute aggregate dashboard metrics strictly scoped to business_id."""
     clean_biz_id = business_id.strip()
 
-    # Load all events for this business ordered chronologically descending
+    # Load all active (non-deleted) events for this business ordered chronologically descending
     events = list(
         db.scalars(
-            select(Event)
-            .where(Event.business_id == clean_biz_id)
+            active_events_query(clean_biz_id)
             .order_by(Event.created_at.desc(), Event.id.desc())
         ).all()
     )

@@ -52,3 +52,9 @@ class CustomerDebtHandler:
         if data["direction"] == "owed_to_business":
             return f"Customer debt recorded: {data['customer']} owes {amount}."
         return f"Customer debt recorded: business owes {data['customer']} {amount}."
+
+    def update_message(self, data: dict[str, Any]) -> str:
+        amount = f"{format_number(data['amount'])} {data['currency']}"
+        if data["direction"] == "owed_to_business":
+            return f"Customer debt updated: {data['customer']} owes {amount}."
+        return f"Customer debt updated: business owes {data['customer']} {amount}."

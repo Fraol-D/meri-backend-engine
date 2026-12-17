@@ -13,6 +13,9 @@ class EventHandler(Protocol):
     def success_message(self, data: dict[str, Any]) -> str:
         ...
 
+    def update_message(self, data: dict[str, Any]) -> str:
+        ...
+
 
 def require_fields(
     data: dict[str, Any],
