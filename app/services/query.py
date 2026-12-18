@@ -16,6 +16,7 @@ from app.services.inventory import compute_inventory_state
 from app.services.normalization import (
     DEFAULT_CURRENCY,
     decimal_from_value,
+    find_close_item_matches,
     format_money,
     format_number,
     money_to_json,
@@ -277,6 +278,15 @@ def _detect_item(text: str, known_items: list[str]) -> str | None:
     )
     if val_match:
         candidate = val_match.group(1).strip()
+        tokens = normalize_key(candidate).split()
+        if tokens and all(tok not in RESERVED_ITEM_WORDS for tok in tokens):
+            return candidate
+    of_match = re.search(
+        r"\b(?:sales|purchases)\s+of\s+([a-z0-9][a-z0-9\s-]{0,30}?)(?:\s+(?:today|yesterday|this|last|in|on)\b|\?|$)",
+        text,
+    )
+    if of_match:
+        candidate = of_match.group(1).strip()
         tokens = normalize_key(candidate).split()
         if tokens and all(tok not in RESERVED_ITEM_WORDS for tok in tokens):
             return candidate
@@ -673,6 +683,28 @@ def _compute_inventory_value(events: list[Event], item_filter: str | None = None
     return {"query_type": "inventory_value", "result": result, "message": message}
 
 
+def _format_item_choices(items: list[str]) -> str:
+    if len(items) == 1:
+        return items[0]
+    if len(items) == 2:
+        return f"{items[0]} or {items[1]}"
+    return ", ".join(items[:-1]) + f", or {items[-1]}"
+
+
+def _canonical_item_names(events: list[Event], *, inventory_only: bool = False) -> list[str]:
+    inv_state = compute_inventory_state(events)
+    items = [str(entry["item"]) for entry in inv_state.values()]
+    if inventory_only:
+        return items
+    seen = {normalize_item_name(name) for name in items}
+    for name in _known_items(events):
+        norm = normalize_item_name(name)
+        if norm not in seen:
+            seen.add(norm)
+            items.append(name)
+    return items
+
+
 def answer_query(
     db: Session,
     business_id: str,
@@ -680,13 +712,35 @@ def answer_query(
     language: str = "en",
 ) -> dict[str, Any]:
     events = _load_events(db, business_id.strip())
-    intent = parse_query(query, known_items=_known_items(events), language=language)
+    known_items = _known_items(events)
+    intent = parse_query(query, known_items=known_items, language=language)
     start, end = period_bounds(intent.period_kind)
     period = _period_result(start, end)
 
     if intent.query_type == "sales_total":
-        gross_total, matched_sales = _sum_amounts(events, "sale", start, end, intent.item)
-        returns_total, matched_returns = _sum_amounts(events, "sale_return", start, end, intent.item)
+        resolved_item = intent.item
+        matched_from: str | None = None
+        gross_total, matched_sales = _sum_amounts(events, "sale", start, end, resolved_item)
+        returns_total, matched_returns = _sum_amounts(events, "sale_return", start, end, resolved_item)
+        if resolved_item and not matched_sales and not matched_returns:
+            known_keys = {normalize_item_name(name) for name in known_items}
+            if normalize_item_name(resolved_item) not in known_keys:
+                matches = find_close_item_matches(
+                    resolved_item, _canonical_item_names(events, inventory_only=False)
+                )
+                if len(matches) == 1:
+                    matched_from = resolved_item
+                    resolved_item = matches[0]
+                    gross_total, matched_sales = _sum_amounts(events, "sale", start, end, resolved_item)
+                    returns_total, matched_returns = _sum_amounts(
+                        events, "sale_return", start, end, resolved_item
+                    )
+                elif len(matches) > 1:
+                    choices = _format_item_choices(matches)
+                    raise NeedsClarification(
+                        f'I don\'t see "{resolved_item}" in your records. Did you mean {choices}?',
+                        ["item"],
+                    )
         currency = _pick_currency([*matched_sales, *matched_returns])
         net_total = gross_total - returns_total
         sold_quantity = sum(
@@ -709,10 +763,12 @@ def answer_query(
             result["returns_count"] = len(matched_returns)
         if period:
             result["period"] = period
-        if intent.item:
-            result["item"] = intent.item
+        if resolved_item:
+            result["item"] = resolved_item
             result["quantity"] = quantity_to_json(net_quantity)
-        item_bit = f" of {intent.item}" if intent.item else ""
+            if matched_from is not None:
+                result["matched_from"] = matched_from
+        item_bit = f" of {resolved_item}" if resolved_item else ""
         if matched_returns:
             message = (
                 f"You sold {format_money(net_total, currency)}{item_bit}{_period_phrase(intent.period_kind)} "
@@ -760,7 +816,25 @@ def answer_query(
         return {"query_type": "expenses_total", "result": result, "message": message}
 
     if intent.query_type == "purchases_total":
-        total, matched = _sum_amounts(events, "purchase", start, end, intent.item)
+        resolved_item = intent.item
+        matched_from = None
+        total, matched = _sum_amounts(events, "purchase", start, end, resolved_item)
+        if resolved_item and not matched:
+            known_keys = {normalize_item_name(name) for name in known_items}
+            if normalize_item_name(resolved_item) not in known_keys:
+                matches = find_close_item_matches(
+                    resolved_item, _canonical_item_names(events, inventory_only=False)
+                )
+                if len(matches) == 1:
+                    matched_from = resolved_item
+                    resolved_item = matches[0]
+                    total, matched = _sum_amounts(events, "purchase", start, end, resolved_item)
+                elif len(matches) > 1:
+                    choices = _format_item_choices(matches)
+                    raise NeedsClarification(
+                        f'I don\'t see "{resolved_item}" in your records. Did you mean {choices}?',
+                        ["item"],
+                    )
         currency = _pick_currency(matched)
         result = {
             "amount": money_to_json(total),
@@ -769,9 +843,11 @@ def answer_query(
         }
         if period:
             result["period"] = period
-        if intent.item:
-            result["item"] = intent.item
-        item_bit = f" of {intent.item}" if intent.item else ""
+        if resolved_item:
+            result["item"] = resolved_item
+            if matched_from is not None:
+                result["matched_from"] = matched_from
+        item_bit = f" of {resolved_item}" if resolved_item else ""
         message = f"You spent {format_money(total, currency)} on purchases{item_bit}{_period_phrase(intent.period_kind)}."
         return {"query_type": "purchases_total", "result": result, "message": message}
 
@@ -808,6 +884,30 @@ def answer_query(
         assert intent.item is not None
         quantity, in_inventory = _inventory_quantity_state(events, intent.item)
         if not in_inventory:
+            matches = find_close_item_matches(
+                intent.item, _canonical_item_names(events, inventory_only=True)
+            )
+            if len(matches) == 1:
+                canonical_item = matches[0]
+                resolved_quantity, _ = _inventory_quantity_state(events, canonical_item)
+                qty = quantity_to_json(resolved_quantity)
+                result = {
+                    "item": canonical_item,
+                    "quantity": qty,
+                    "in_inventory": True,
+                    "matched_from": intent.item,
+                }
+                message = (
+                    f"Showing stock for {canonical_item}: you have "
+                    f"{format_number(qty)} {canonical_item} left."
+                )
+                return {"query_type": "inventory_quantity", "result": result, "message": message}
+            if len(matches) > 1:
+                choices = _format_item_choices(matches)
+                raise NeedsClarification(
+                    f'I don\'t see "{intent.item}" in your stock. Did you mean {choices}?',
+                    ["item"],
+                )
             result = {"item": intent.item, "quantity": 0, "in_inventory": False}
             message = f"You haven't added {intent.item} to your stock yet."
             return {"query_type": "inventory_quantity", "result": result, "message": message}
@@ -817,6 +917,23 @@ def answer_query(
         return {"query_type": "inventory_quantity", "result": result, "message": message}
 
     if intent.query_type == "inventory_value":
+        if intent.item is not None:
+            _qty, in_inventory = _inventory_quantity_state(events, intent.item)
+            if not in_inventory:
+                matches = find_close_item_matches(
+                    intent.item, _canonical_item_names(events, inventory_only=True)
+                )
+                if len(matches) == 1:
+                    canonical_item = matches[0]
+                    answered = _compute_inventory_value(events, item_filter=canonical_item)
+                    answered["result"]["matched_from"] = intent.item
+                    return answered
+                if len(matches) > 1:
+                    choices = _format_item_choices(matches)
+                    raise NeedsClarification(
+                        f'I don\'t see "{intent.item}" in your stock. Did you mean {choices}?',
+                        ["item"],
+                    )
         return _compute_inventory_value(events, item_filter=intent.item)
 
     if intent.query_type == "customer_debt":
