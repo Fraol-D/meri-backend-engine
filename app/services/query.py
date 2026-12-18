@@ -118,6 +118,14 @@ RESERVED_ITEM_WORDS = {
     "current",
     "remaining",
     "our",
+    "summary",
+    "overview",
+    "report",
+    "spending",
+    "time",
+    "overall",
+    "lifetime",
+    "ever",
 }
 
 CUSTOMER_STOPWORDS = {
@@ -198,6 +206,12 @@ def _detect_period(text: str) -> PeriodKind:
         return "last_month"
     if re.search(r"\bthis\s+month\b|\bthe\s+month\b", text, flags=re.IGNORECASE):
         return "month"
+    if re.search(
+        r"\ball[\s-]+time\b|\boverall\b|\bso\s+far\b|\bever\b|\blifetime\b",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        return "all"
     return "all"
 
 
@@ -282,7 +296,7 @@ def _detect_item(text: str, known_items: list[str]) -> str | None:
         if tokens and all(tok not in RESERVED_ITEM_WORDS for tok in tokens):
             return candidate
     of_match = re.search(
-        r"\b(?:sales|purchases)\s+of\s+([a-z0-9][a-z0-9\s-]{0,30}?)(?:\s+(?:today|yesterday|this|last|in|on)\b|\?|$)",
+        r"\b(?:sales|purchases)\s+of\s+([a-z0-9][a-z0-9\s-]{0,30}?)(?:\s+(?:today|yesterday|this|last|all|overall|so|ever|lifetime|in|on)\b|\?|$)",
         text,
     )
     if of_match:
@@ -349,6 +363,7 @@ def parse_query(
     supplier_side = bool(re.search(r"\b(supplier|suppliers|vendor|vendors)\b", text))
     debt_word = bool(re.search(r"\b(owe|owes|owed|debt|receivable)\b", text))
     top = bool(re.search(r"\b(biggest|largest|top)\b", text))
+    summary = bool(re.search(r"\b(?:summary|overview|report)\b", text))
 
     if leftover_sales:
         raise _unclear(
@@ -358,7 +373,7 @@ def parse_query(
         raise _unclear(
             "I could not tell who owes whom. Try asking who owes you, or how much a named customer owes you."
         )
-    if purchase and expense_core:
+    if purchase and expense_core and not summary:
         raise _unclear(
             "I could not tell whether you are asking about expenses or purchases."
         )
@@ -393,6 +408,8 @@ def parse_query(
         signals = [name for name in signals if name != "expenses_total"]
 
     unique = list(dict.fromkeys(signals))
+    if summary and len(unique) != 1:
+        unique = ["business_summary"]
     if len(unique) != 1:
         if not _is_english(language):
             raise _unclear(ENGLISH_ONLY_QUERY_MESSAGE)
@@ -407,7 +424,7 @@ def parse_query(
         return QueryIntent(query_type=query_type, customer=customer)
     if query_type in {"sales_total", "purchases_total"}:
         return QueryIntent(query_type=query_type, period_kind=period, item=item)
-    if query_type in {"expenses_total", "expenses_top", "profit"}:
+    if query_type in {"expenses_total", "expenses_top", "profit", "business_summary"}:
         return QueryIntent(query_type=query_type, period_kind=period)
     return QueryIntent(query_type=query_type, period_kind=period, item=item)
 
@@ -716,6 +733,38 @@ def answer_query(
     intent = parse_query(query, known_items=known_items, language=language)
     start, end = period_bounds(intent.period_kind)
     period = _period_result(start, end)
+
+    if intent.query_type == "business_summary":
+        gross_sales, sale_events = _sum_amounts(events, "sale", start, end)
+        returns_total, return_events = _sum_amounts(events, "sale_return", start, end)
+        expenses_total, expense_events = _sum_amounts(events, "expense", start, end)
+        purchases_total, purchase_events = _sum_amounts(events, "purchase", start, end)
+        currency = _pick_currency(
+            [*sale_events, *return_events, *expense_events, *purchase_events]
+        )
+        net_sales = gross_sales - returns_total
+        result = {
+            "sales": money_to_json(net_sales),
+            "expenses": money_to_json(expenses_total),
+            "purchases": money_to_json(purchases_total),
+            "currency": currency,
+            "sales_count": len(sale_events),
+            "expenses_count": len(expense_events),
+            "purchases_count": len(purchase_events),
+        }
+        if period:
+            result["period"] = period
+        summary_body = (
+            f"sales {format_money(net_sales, currency)}, "
+            f"expenses {format_money(expenses_total, currency)}, "
+            f"purchases {format_money(purchases_total, currency)}."
+        )
+        period_label = _period_phrase(intent.period_kind).strip()
+        if period_label:
+            message = f"Summary for {period_label}: {summary_body}"
+        else:
+            message = f"All-time summary: {summary_body}"
+        return {"query_type": "business_summary", "result": result, "message": message}
 
     if intent.query_type == "sales_total":
         resolved_item = intent.item

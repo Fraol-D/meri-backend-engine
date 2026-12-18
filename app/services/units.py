@@ -52,6 +52,22 @@ UNIT_WORDS: frozenset[str] = frozenset(
         "meters",
         "metre",
         "metres",
+        "crate",
+        "crates",
+        "sack",
+        "sacks",
+        "tray",
+        "trays",
+        "case",
+        "cases",
+        "bale",
+        "bales",
+        "gross",
+        "ደርዘን",
+        "ካርቶን",
+        "ሳጥን",
+        "ጆንያ",
+        "እሽግ",
     }
 )
 
