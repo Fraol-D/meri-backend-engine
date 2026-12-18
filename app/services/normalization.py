@@ -1,3 +1,4 @@
+from collections.abc import Iterable
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import re
@@ -209,15 +210,269 @@ def normalize_date(value: Any, *, today: date | None = None) -> str:
     return parsed.isoformat()
 
 
+_CURRENCY_ALIASES: dict[str, str] = {
+    "$": "USD",
+    "US$": "USD",
+    "USD": "USD",
+    "DOLLAR": "USD",
+    "DOLLARS": "USD",
+    "US DOLLAR": "USD",
+    "US DOLLARS": "USD",
+    "€": "EUR",
+    "EUR": "EUR",
+    "EURO": "EUR",
+    "EUROS": "EUR",
+    "£": "GBP",
+    "GBP": "GBP",
+    "POUND": "GBP",
+    "POUNDS": "GBP",
+    "BIRR": "ETB",
+    "BR": "ETB",
+    "ETB": "ETB",
+    "ETHIOPIAN BIRR": "ETB",
+    "ብር": "ETB",
+}
+
+
 def normalize_currency(value: Any) -> str:
     if is_blank(value):
         return DEFAULT_CURRENCY
     if not isinstance(value, str):
         raise ValueError("currency must be a string.")
-    currency = value.strip().upper()
-    if not currency:
+    cleaned = " ".join(value.strip().split())
+    if not cleaned:
         return DEFAULT_CURRENCY
-    return currency
+    upper = cleaned.upper()
+    if upper in _CURRENCY_ALIASES:
+        return _CURRENCY_ALIASES[upper]
+    if cleaned in _CURRENCY_ALIASES:
+        return _CURRENCY_ALIASES[cleaned]
+    if len(upper) == 3 and upper.isascii() and upper.isalpha():
+        return upper
+    return upper
+
+
+def apply_currency_conversion(data: dict[str, Any]) -> dict[str, Any]:
+    """Normalize currency metadata and convert foreign amounts to ETB when exchange_rate is given.
+
+    Never fabricates live FX rates.
+    """
+    result = dict(data)
+    currency = normalize_currency(result.get("currency"))
+    result["currency"] = currency
+
+    rate_dec: Decimal | None = None
+    if "exchange_rate" in result and result["exchange_rate"] is not None:
+        try:
+            rate_dec = to_decimal(result["exchange_rate"], "exchange_rate")
+        except ValueError as exc:
+            raise ValueError("exchange_rate must be a positive number.") from exc
+        if rate_dec <= 0:
+            raise ValueError("exchange_rate must be a positive number.")
+
+    orig_amount_dec: Decimal | None = None
+    if "original_amount" in result and result["original_amount"] is not None:
+        try:
+            orig_amount_dec = to_decimal(result["original_amount"], "original_amount")
+        except ValueError as exc:
+            raise ValueError("original_amount must be a positive number.") from exc
+        if orig_amount_dec <= 0:
+            raise ValueError("original_amount must be a positive number.")
+
+    orig_currency: str | None = None
+    if "original_currency" in result and not is_blank(result["original_currency"]):
+        orig_currency = normalize_currency(result["original_currency"])
+
+    if rate_dec is not None and currency != DEFAULT_CURRENCY:
+        amount_dec = to_decimal(result.get("amount"), "amount")
+        converted_dec = round_money(amount_dec * rate_dec)
+        if converted_dec <= 0:
+            raise ValueError("Amount must be greater than zero.")
+        if converted_dec > MAX_AMOUNT:
+            raise ValueError("amount exceeds the maximum allowed value.")
+
+        result["original_amount"] = quantity_to_json(amount_dec)
+        result["original_currency"] = currency
+        result["exchange_rate"] = quantity_to_json(rate_dec)
+        result["amount"] = money_to_json(converted_dec)
+        result["currency"] = DEFAULT_CURRENCY
+
+        if "paid_amount" in result and result["paid_amount"] is not None:
+            paid_dec = to_decimal(result["paid_amount"], "paid_amount")
+            converted_paid = round_money(paid_dec * rate_dec)
+            result["paid_amount"] = money_to_json(converted_paid)
+        return result
+
+    if rate_dec is not None:
+        result["exchange_rate"] = quantity_to_json(rate_dec)
+    if orig_amount_dec is not None:
+        result["original_amount"] = quantity_to_json(orig_amount_dec)
+    if orig_currency is not None:
+        result["original_currency"] = orig_currency
+
+    return result
+
+
+def damerau_levenshtein_distance(a: str, b: str) -> int:
+    """Compute Optimal String Alignment (Damerau-Levenshtein) edit distance."""
+    if a == b:
+        return 0
+    len_a, len_b = len(a), len(b)
+    if len_a == 0:
+        return len_b
+    if len_b == 0:
+        return len_a
+
+    d = [[0] * (len_b + 1) for _ in range(len_a + 1)]
+    for i in range(len_a + 1):
+        d[i][0] = i
+    for j in range(len_b + 1):
+        d[0][j] = j
+
+    for i in range(1, len_a + 1):
+        for j in range(1, len_b + 1):
+            cost = 0 if a[i - 1] == b[j - 1] else 1
+            val = min(
+                d[i - 1][j] + 1,
+                d[i][j - 1] + 1,
+                d[i - 1][j - 1] + cost,
+            )
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                val = min(val, d[i - 2][j - 2] + 1)
+            d[i][j] = val
+    return d[len_a][len_b]
+
+
+def _token_base(token: str) -> str:
+    compact = token.replace("-", "")
+    singular = singular_token(compact)
+    return singular if singular is not None else compact
+
+
+def _token_typo_distance(q_tok: str, c_tok: str) -> int | None:
+    q_raw = q_tok.replace("-", "")
+    c_raw = c_tok.replace("-", "")
+    if not q_raw or not c_raw:
+        return None
+    q_base = _token_base(q_tok)
+    c_base = _token_base(c_tok)
+
+    if q_raw == c_raw or q_base == c_base:
+        return 0
+
+    # Do not treat exact known pluralia-tantum words (e.g. "shorts", "pants") as typos of other words.
+    if q_raw in DO_NOT_SINGULARIZE:
+        return None
+
+    dist = min(
+        damerau_levenshtein_distance(q_base, c_base),
+        damerau_levenshtein_distance(q_raw, c_raw),
+    )
+    if dist != 1:
+        return None
+
+    min_len = min(len(q_base), len(c_base))
+    max_len = max(len(q_base), len(c_base))
+
+    if min_len < 3:
+        return None
+
+    # Short 3-char base words (e.g. hat/cat, pen/pan): only allow adjacent transposition with same first char.
+    if max_len <= 3:
+        if sorted(q_base) == sorted(c_base) and q_base[0] == c_base[0]:
+            return 1
+        return None
+
+    # 3-vs-4 char words (e.g. blu -> blue): require same first char.
+    if min_len == 3 and max_len == 4:
+        if q_base[0] == c_base[0]:
+            return 1
+        return None
+
+    # 4-vs-4 char words (e.g. coat vs boat): require same first char or pure transposition.
+    if min_len == 4 and max_len == 4:
+        if q_base[0] == c_base[0] or sorted(q_base) == sorted(c_base):
+            return 1
+        return None
+
+    return 1
+
+
+def find_close_item_matches(query_item: str, candidates: Iterable[str]) -> list[str]:
+    """Find conservative near-miss typo matches among known item names.
+
+    Priority:
+    1. Exact or singular/plural match (always wins first).
+    2. Full-item near-miss match (same token count, every token close; or hyphen/compound match).
+    3. For single-word queries only, close match against the head noun (last token) of multi-word items.
+    """
+    q_key = normalize_key(query_item)
+    if not q_key:
+        return []
+    q_norm = normalize_item_name(query_item)
+
+    deduped: list[tuple[str, str, str]] = []
+    seen_norms: set[str] = set()
+    for raw in candidates:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        display = raw.strip()
+        c_key = normalize_key(display)
+        c_norm = normalize_item_name(display)
+        if not c_key or c_norm in seen_norms:
+            continue
+        seen_norms.add(c_norm)
+        deduped.append((display, c_key, c_norm))
+
+    if not deduped:
+        return []
+
+    # Tier 0: exact / singular-plural match
+    exact = [name for name, c_key, c_norm in deduped if c_key == q_key or c_norm == q_norm]
+    if exact:
+        return sorted(exact, key=lambda s: (s.lower(), s))
+
+    q_tokens = q_key.split(" ")
+
+    # Tier 1: full-item match (same token count, or hyphen/compound collapse)
+    full_matches: list[tuple[int, str]] = []
+    for name, c_key, _c_norm in deduped:
+        c_tokens = c_key.split(" ")
+        if len(q_tokens) == len(c_tokens):
+            dists = [_token_typo_distance(qt, ct) for qt, ct in zip(q_tokens, c_tokens)]
+            if all(d is not None for d in dists):
+                full_matches.append((sum(d for d in dists if d is not None), name))
+        elif "-" in q_key or "-" in c_key or min(len(q_tokens), len(c_tokens)) == 1:
+            q_joined = q_key.replace(" ", "")
+            c_joined = c_key.replace(" ", "")
+            d = _token_typo_distance(q_joined, c_joined)
+            if d is not None:
+                full_matches.append((d, name))
+
+    if full_matches:
+        best_dist = min(d for d, _ in full_matches)
+        return sorted(
+            [name for d, name in full_matches if d == best_dist],
+            key=lambda s: (s.lower(), s),
+        )
+
+    # Tier 2: single-word query matching the head noun (last token) of multi-word items
+    if len(q_tokens) == 1:
+        head_matches: list[tuple[int, str]] = []
+        for name, c_key, _c_norm in deduped:
+            c_tokens = c_key.split(" ")
+            if len(c_tokens) >= 2:
+                d = _token_typo_distance(q_tokens[0], c_tokens[-1])
+                if d is not None:
+                    head_matches.append((d, name))
+        if head_matches:
+            best_dist = min(d for d, _ in head_matches)
+            return sorted(
+                [name for d, name in head_matches if d == best_dist],
+                key=lambda s: (s.lower(), s),
+            )
+
+    return []
 
 
 def format_number(value: int | float | Decimal) -> str:

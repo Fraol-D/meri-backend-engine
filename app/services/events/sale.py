@@ -5,7 +5,9 @@ from app.errors import NeedsClarification
 from app.services.balances import sale_unpaid_amount
 from app.services.events.base import reject_if, require_fields
 from app.services.normalization import (
+    apply_currency_conversion,
     as_non_empty_string,
+    decimal_from_value,
     format_number,
     normalize_currency,
     normalize_date,
@@ -61,14 +63,6 @@ class SaleHandler:
             reject_if(paid_dec < 0, "Paid amount must be zero or greater.")
             reject_if(paid_dec > amount_dec, "Paid amount cannot exceed sale amount.")
 
-        if paid_dec is not None:
-            unpaid = amount_dec - paid_dec
-            if unpaid > 0 and customer is None:
-                raise NeedsClarification(
-                    f"Who owes the remaining {format_number(unpaid)} {currency}?",
-                    ["customer"],
-                )
-
         normalized = dict(data)
         normalized.update(
             {
@@ -86,6 +80,19 @@ class SaleHandler:
             normalized["paid_amount"] = (
                 quantity_to_json(paid_dec) if paid_dec is not None else None
             )
+
+        normalized = apply_currency_conversion(normalized)
+
+        if normalized.get("paid_amount") is not None:
+            unpaid = decimal_from_value(normalized["amount"]) - decimal_from_value(
+                normalized["paid_amount"]
+            )
+            if unpaid > 0 and customer is None:
+                raise NeedsClarification(
+                    f"Who owes the remaining {format_number(unpaid)} {normalized['currency']}?",
+                    ["customer"],
+                )
+
         return normalized
 
     def success_message(self, data: dict[str, Any]) -> str:
