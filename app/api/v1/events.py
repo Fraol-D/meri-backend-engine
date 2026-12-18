@@ -2,7 +2,7 @@ from datetime import date, datetime, timezone
 import re
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Header, Query, status
+from fastapi import APIRouter, Body, Depends, Header, Query, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -13,6 +13,8 @@ from app.db import get_db
 from app.errors import AppError, NotFoundError, ValidationFailed
 from app.models import Event, active_events_query, utcnow
 from app.schemas import (
+    BulkDeleteEventsRequest,
+    BulkDeleteEventsResponse,
     EventDeleteResponse,
     EventListResponse,
     EventPayload,
@@ -97,6 +99,24 @@ def _parse_types_filter(raw_types: str | None) -> list[str] | None:
             seen.add(token)
             parsed.append(token)
     return parsed
+
+
+def _normalize_types_list(raw_types: list[str] | None) -> list[str] | None:
+    if not raw_types:
+        return None
+    parsed: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_types:
+        token = raw.strip()
+        if not token or token not in _SUPPORTED_TYPE_SET:
+            supported = ", ".join(SUPPORTED_EVENT_TYPES)
+            raise ValidationFailed(
+                f"Unsupported event_type '{token}'. Supported types: {supported}."
+            )
+        if token not in seen:
+            seen.add(token)
+            parsed.append(token)
+    return parsed or None
 
 
 def _parse_iso_date_param(raw_value: str | None, field: str) -> date | None:
@@ -286,6 +306,72 @@ def delete_event(
         event_id=event_id_out,
         deleted_at=deleted_at_out,
         message="Record deleted.",
+    )
+
+
+@router.post("/events/bulk-delete", response_model=BulkDeleteEventsResponse)
+def bulk_delete_events(
+    payload: BulkDeleteEventsRequest = Body(default_factory=BulkDeleteEventsRequest),
+    db: Session = Depends(get_db),
+    business_id: str = Depends(get_authenticated_business_id),
+) -> BulkDeleteEventsResponse:
+    normalized_types = _normalize_types_list(payload.types)
+
+    stmt = active_events_query(business_id)
+    if normalized_types:
+        stmt = stmt.where(Event.event_type.in_(normalized_types))
+
+    try:
+        events = list(db.scalars(stmt).all())
+    except Exception as exc:
+        db.rollback()
+        raise _persistence_error("Failed to load events.") from exc
+
+    count = len(events)
+
+    if payload.confirm is not True:
+        record_word = "record" if count == 1 else "records"
+        if normalized_types:
+            scope_label = ", ".join(normalized_types)
+            message = (
+                f"Confirmation required before deleting {count} active "
+                f"{scope_label} {record_word}."
+            )
+        else:
+            message = f"Confirmation required before deleting {count} active {record_word}."
+        raise AppError(
+            "CONFIRMATION_REQUIRED",
+            message,
+            status_code=status.HTTP_400_BAD_REQUEST,
+            details={"active_count": count, "types": normalized_types},
+        )
+
+    if count == 0:
+        return BulkDeleteEventsResponse(
+            deleted_count=0,
+            types=normalized_types,
+            deleted_at=None,
+            message="No active records to delete.",
+        )
+
+    now = utcnow()
+    deleted_at_out = _iso_utc(now)
+    for event in events:
+        event.deleted_at = now
+
+    try:
+        db.flush()
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        raise _persistence_error("Failed to delete events.") from exc
+
+    record_word = "record" if count == 1 else "records"
+    return BulkDeleteEventsResponse(
+        deleted_count=count,
+        types=normalized_types,
+        deleted_at=deleted_at_out,
+        message=f"Deleted {count} {record_word}.",
     )
 
 
