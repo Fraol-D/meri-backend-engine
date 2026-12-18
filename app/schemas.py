@@ -87,6 +87,21 @@ class EventDeleteResponse(BaseModel):
     message: str
 
 
+class BulkDeleteEventsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    confirm: bool = False
+    types: list[str] | None = None
+
+
+class BulkDeleteEventsResponse(BaseModel):
+    success: bool = True
+    deleted_count: int
+    types: list[str] | None = None
+    deleted_at: str | None = None
+    message: str
+
+
 class QueryRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
